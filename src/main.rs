@@ -1569,7 +1569,7 @@ enum Command {
         #[arg(long, default_value_t = store::default_max_input_bytes())]
         max_input_bytes: u64,
     },
-    /// Save an immutable SNES discovery view. Trace is a local states TSV.
+    /// Save a SNES analysis. Trace is a local CPU states TSV.
     SnesAnalyze {
         input: String,
         #[arg(long)]
@@ -1577,9 +1577,31 @@ enum Command {
         #[arg(long, default_value = ".zword")]
         store: PathBuf,
     },
-    /// Generate a new, standalone WLA-DX project from a SNES cartridge file or binary ID.
+    /// Page through unresolved transfers and discovery issues.
+    SnesCandidates {
+        binary_id: String,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long, default_value = ".zword")]
+        store: PathBuf,
+    },
+    /// Apply a JSON array of keyed review edits to a saved SNES view.
+    SnesRefine {
+        binary_id: String,
+        #[arg(long)]
+        edits: String,
+        #[arg(long)]
+        expected_revision: Option<u64>,
+        #[arg(long, default_value = ".zword")]
+        store: PathBuf,
+    },
+    /// Generate a new, standalone WLA-DX project from a SNES cartridge, SPC snapshot or analysis ID.
     SnesExport {
         input: String,
+        #[arg(long)]
+        revision: Option<u64>,
         #[arg(long)]
         output: PathBuf,
         /// Instruction states TSV (offset, opcode, status_mx, emulation).
@@ -4588,13 +4610,42 @@ fn run(command: Command) -> Result<()> {
             )?;
             println!("{result}");
         }
+        Command::SnesCandidates {
+            binary_id,
+            offset,
+            limit,
+            store,
+        } => {
+            let index = zword::snes::nav::Index::open(&store, &binary_id)?
+                .ok_or_else(|| anyhow::anyhow!("expected SNES view"))?;
+            println!("{}", index.candidates(offset, limit)?);
+        }
+        Command::SnesRefine {
+            binary_id,
+            edits,
+            expected_revision,
+            store,
+        } => {
+            println!(
+                "{}",
+                zword::snes::review::refine(
+                    &store,
+                    &binary_id,
+                    serde_json::from_str(&edits)?,
+                    expected_revision,
+                    zword::annotations::Source::User
+                )?
+            );
+        }
         Command::SnesExport {
+            revision,
             input,
             output,
             trace,
             store,
         } => {
-            let summary = zword::snes::export(&store, &input, &output, trace.as_deref())?;
+            let summary =
+                zword::snes::export_at(&store, &input, &output, trace.as_deref(), revision)?;
             println!("{}", serde_json::to_string(&summary)?);
         }
         Command::InstructionsAt {

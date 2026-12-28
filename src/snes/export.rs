@@ -39,6 +39,8 @@ fn write_data(out: &mut impl Write, data: &[u8], start: usize, kind: &str) -> Re
 fn data_kind(c: Cell) -> &'static str {
     if c.issue == Some("conflicting_boundaries") {
         "conflict"
+    } else if c.manual && !c.pointer {
+        "data"
     } else if c.pointer {
         "pointer"
     } else {
@@ -63,10 +65,21 @@ fn instruction(
         && cells[dest].is_start()
         && target == cart.canonical(dest)
         && dest / cart.bank_size() < 0x7e
+        && cart.mapper != "sa1"
         && !(cart.mapper == "hirom" && op.len == 4)
     {
         let suffix = ["", "", "b", "w", "l"][op.len];
-        label = Some(format!("L{dest:06X}.{suffix}"));
+        label = Some(format!(
+            "{}.{suffix}",
+            cart.review
+                .names
+                .get(&dest)
+                .cloned()
+                .unwrap_or_else(|| format!("L{dest:06X}"))
+        ));
+    }
+    if label.is_none() && op.addr == Addr::Rel {
+        label = Some((op.value as i8).to_string());
     }
     match op.addr {
         Addr::ImmM => writeln!(out, ".ACCU {}", 8 * (op.len - 1))?,
@@ -89,25 +102,48 @@ pub fn export(
     output: &Path,
     trace: Option<&Path>,
 ) -> Result<Value> {
+    export_at(store_path, input, output, trace, None)
+}
+pub fn export_at(
+    store_path: &Path,
+    input: &str,
+    output: &Path,
+    trace: Option<&Path>,
+    revision: Option<u64>,
+) -> Result<Value> {
     let max = (MAX_ROM + 512) as u64;
     let target = onecall::resolve_cli_target(store_path, input, max)?;
     let path = store::open_snapshot_with_max_bytes(store_path, &target.binary_id, Some(max))?;
-    let (path, saved) = super::view::inputs(store_path, path)?;
+    let recipe = path;
+    let (path, saved) = super::view::inputs(store_path, recipe.clone())?;
     anyhow::ensure!(
-        saved.is_none() || trace.is_none(),
+        super::view::read(&recipe)?.is_none() || trace.is_none(),
         "a saved trace cannot be overridden"
     );
     let trace = trace.or(saved.as_deref());
     let mut file = File::open(path)?;
     let length = file.metadata()?.len();
-    let (report, bytes) = super::read(&mut file, length)?;
-    let cart = &report.cartridge;
+    let (mut report, bytes) = super::read(&mut file, length)?;
+    let cart = &mut report.cartridge;
     if let Some(reason) = cart.unsupported {
         bail!("{reason}");
     }
-    let (prefix, rom) = bytes.split_at(cart.prefix_bytes);
+    let (prefix, body) = bytes.split_at(cart.prefix_bytes);
+    let (rom, suffix) = body.split_at(cart.rom_bytes);
+    super::review::load(store_path, &recipe, revision, cart, rom)?;
     let discovery = discovery::discover(cart, rom, trace)?;
     let cells = &discovery.cells;
+    let mut io = BTreeMap::<usize, Vec<String>>::new();
+    for edge in &discovery.edges {
+        if edge.kind == "hardware"
+            && let Some(name) = cart.register(edge.target)
+            && let Some(site) = cart.offset(edge.source)
+        {
+            io.entry(site)
+                .or_default()
+                .push(format!("{} {name}", edge.evidence));
+        }
+    }
     let banks = rom.len() / cart.bank_size();
     store::create_private_directory(output)
         .with_context(|| format!("export requires a new directory at {}", output.display()))?;
@@ -162,6 +198,12 @@ pub fn export(
                 writeln!(out, "; {pos:06X} {reason}")?;
             }
             if c.label && pos != cart.header().start {
+                if let Some(text) = cart.review.comments.get(&pos) {
+                    writeln!(out, "; {text}")?;
+                }
+                if let Some(name) = cart.review.names.get(&pos) {
+                    writeln!(out, "{name}:")?;
+                }
                 writeln!(out, "L{pos:06X}:")?;
             }
             let (kind, n) = if pos == cart.header().start {
@@ -187,6 +229,12 @@ pub fn export(
                         break;
                     }
                     if cells[until].label {
+                        if let Some(text) = cart.review.comments.get(&until) {
+                            writeln!(fx, "; {text}")?;
+                        }
+                        if let Some(name) = cart.review.names.get(&until) {
+                            writeln!(fx, "{name}:")?;
+                        }
                         writeln!(fx, "L{until:06X}:")?;
                     }
                     let op = gsu::decode(&rom[until..], mode)
@@ -208,9 +256,30 @@ pub fn export(
                 let n = until - pos;
                 writeln!(out, "    .incbin \"gsu.bin\" SKIP {pos} READ {n}")?;
                 ("superfx", n)
+            } else if c.is_start() && cart.spc.is_some() {
+                if let Some(notes) = io.get(&pos) {
+                    writeln!(out, "; {}", notes.join(", "))?;
+                }
+                let op = super::spc::decode(&rom[pos..], pos as u16)
+                    .map_err(|_| anyhow::anyhow!("lost SPC instruction"))?;
+                let mut text = op.text;
+                if op.target.is_some() && !op.call && rom[pos] != 0x5f {
+                    // WLA expects a signed displacement for a numeric branch operand.
+                    text.truncate(text.len() - 5);
+                    text.push_str(&format!("${:02X}", rom[pos + op.len - 1]));
+                }
+                writeln!(out, "    {text} ; {pos:04X}")?;
+                instructions += 1;
+                ("inferred", op.len)
             } else if c.is_start() {
                 let op = cpu::decode(&rom[pos..], c.state)
                     .map_err(|_| anyhow::anyhow!("lost instruction state at {pos:#x}"))?;
+                if c.sa1 {
+                    writeln!(out, "; SA-1")?;
+                }
+                if let Some(notes) = io.get(&pos) {
+                    writeln!(out, "; {}", notes.join(", "))?;
+                }
                 instruction(&mut out, op, rom, pos, cart, cells)?;
                 instructions += 1;
                 if c.observed != 0 {
@@ -243,21 +312,33 @@ pub fn export(
     }
     main.flush()?;
     let candidates = discovery.edges.iter().filter(|e| e.kind == "candidate");
+    let is_spc = cart.spc.is_some();
     let summary = json!({
         "unresolved_transfers":candidates.clone().count(),
         "observed_successors":discovery.edges.iter().filter(|e|e.evidence=="observed").count(),
-        "binary_id":target.binary_id,"snes":report,"banks":banks,
-        "instructions":instructions,"superfx_instructions":superfx_instructions,"observed_starts":observed,"observed_states":states,
+        "binary_id":target.binary_id,"revision":cart.review.revision,"snes":report,"banks":banks,
+        "instructions":instructions,"sa1_instructions":cells.iter().filter(|c|c.sa1 && c.is_start()).count(),"superfx_instructions":superfx_instructions,"observed_starts":observed,"observed_states":states,
         "byte_counts":counts,"limit_reached":discovery.limited,"issue_count":issue_count,
         "status":if discovery.limited || issue_count!=0 || counts.contains_key("unclassified") {"partial"} else {"complete"},
     });
     let mut analysis = summary.clone();
+    analysis["hardware"] = json!(
+        discovery
+            .edges
+            .iter()
+            .filter(|e| e.kind == "hardware" || e.evidence == "dma_source")
+            .take(4096)
+            .collect::<Vec<_>>()
+    );
     analysis["candidates"] = Value::Array(
         candidates
             .take(4096)
             .map(|e| {
                 let mut row = json!(e);
-                if e.evidence == "gsu_register" {
+                if e.evidence == "pointer_location" {
+                    row["pointer"] = json!(e.target);
+                    row["target"] = Value::Null;
+                } else if matches!(e.evidence, "gsu_register" | "spc_indirect") {
                     row["target"] = Value::Null;
                 }
                 row
@@ -268,13 +349,20 @@ pub fn export(
         discovery
             .edges
             .iter()
-            .filter(|e| e.kind == "launch")
+            .filter(|e| matches!(e.kind, "launch" | "sa1_launch"))
             .take(4096)
             .collect::<Vec<_>>()
     );
     analysis["issues"] = Value::Array(issues);
     write("analysis.json", &serde_json::to_vec_pretty(&analysis)?)?;
     write("src/linkfile", b"[objects]\ngame.o\n")?;
+    if is_spc {
+        write("src/prefix.bin", prefix)?;
+        write("src/suffix.bin", suffix)?;
+        write("Makefile",b".PHONY: all\nall:\n\twla-spc700 -o game.o src/main.s\n\twlalink -S src/linkfile ram.bin\n\tcat src/prefix.bin ram.bin src/suffix.bin > snapshot.spc\n")?;
+        write("README.md",b"Run `make` with WLA-DX to rebuild snapshot.spc. Labels refer to ARAM addresses. File metadata and DSP state are preserved separately.\n")?;
+        return Ok(summary);
+    }
     write("README.md",b"Run `make` with WLA-DX 10.9a to produce game.smc and game.sym.\nLabels use headerless hexadecimal ROM offsets. Data marked unclassified may include code.\nThe first 4096 discovery issues are in analysis.json. Original checksums are preserved.\n")?;
     let assemble_fx = if let Some(mut fx) = graphics {
         fx.flush()?;

@@ -16,6 +16,8 @@ use std::{
 pub(super) struct Cell {
     // Zero for unclassified bytes, 1..4 at starts, OPERAND for interiors.
     pub size: u8,
+    pub manual: bool,
+    pub sa1: bool,
     pub state: State,
     pub observed: u8,
     pub label: bool,
@@ -67,6 +69,9 @@ pub(super) fn conflict(cells: &mut [Cell], pos: usize) {
         start -= 1;
     }
     let n = cells[start].size.max(1) as usize;
+    if cells[start].manual {
+        return;
+    }
     if cells[start].observed == 0 {
         for c in &mut cells[start..start + n] {
             c.size = 0;
@@ -79,10 +84,15 @@ pub(super) fn conflict(cells: &mut [Cell], pos: usize) {
 }
 
 pub(super) fn discover(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Result<Discovery> {
+    if cart.spc.is_some() {
+        anyhow::ensure!(trace.is_none(), "SPC snapshots do not accept CPU traces");
+        return super::spc::discover(cart, rom);
+    }
     let mut analysis = walk(cart, rom, trace)?;
     if cart.superfx() && !analysis.limited {
         super::graphics::discover(cart, rom, &mut analysis);
     }
+    cart.review.validate(cart, &mut analysis)?;
     Ok(analysis)
 }
 
@@ -93,6 +103,7 @@ fn walk(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Result<Discovery>
     } else {
         BTreeSet::new()
     };
+    cart.review.reserve(cart, rom, &mut cells)?;
     let mut edges = BTreeSet::new();
     for &(src, dest) in &successors {
         let op = cpu::decode(&rom[src..], cells[src].state).unwrap();
@@ -139,9 +150,29 @@ fn walk(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Result<Discovery>
         });
     }
 
+    for (pc, state, mode) in cart.review.entries() {
+        edges.insert(Edge {
+            source: pc,
+            target: pc,
+            kind: "entry",
+            evidence: if mode.is_some() {
+                "gsu_manual"
+            } else {
+                "manual"
+            },
+        });
+        if mode.is_none() {
+            work.push(Work {
+                pc,
+                state,
+                facts: Facts::manual(cart.review.sa1.contains(&cart.offset(pc).unwrap())),
+                caller: None,
+            });
+        }
+    }
     let mut calls: Vec<Call> = Vec::new();
     // Each invocation needs its own return path, even for a previously seen routine.
-    let mut visited = HashMap::<(u32, Option<usize>), (State, Facts)>::new();
+    let mut visited = HashMap::<(u32, usize, Option<usize>), (State, Facts)>::new();
     // Trace starts are already reserved. Also visit those unreachable
     // from the vectors, without treating adjacent samples as successors.
     let mut observed = cells
@@ -172,21 +203,31 @@ fn walk(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Result<Discovery>
             });
         }
         budget -= 1;
-        let Some(pos) = cart.offset(pc) else { continue };
+        let site = cart.project(pc, facts.mmc);
+        let Some(pos) = cart.offset(site) else {
+            continue;
+        };
+        if cells[pos].is_start() && cells[pos].sa1 != facts.sa1 {
+            cells[pos].issue = Some("processor_overlap");
+            continue;
+        }
         if cart.header().contains(&pos) {
             continue;
         }
-        if cells[pos].observed != 0 {
+        if cells[pos].manual && (!cells[pos].is_start() || cells[pos].gsu.is_some()) {
+            continue;
+        }
+        if cells[pos].observed != 0 || cells[pos].manual {
             state = cells[pos].state;
         }
-        if let Some((old, known)) = visited.get_mut(&(pc, caller)) {
+        if let Some((old, known)) = visited.get_mut(&(pc, pos, caller)) {
             if !(old.merge(state) | known.join(&facts)) {
                 continue;
             }
             state = *old;
             facts = known.clone();
         } else {
-            visited.insert((pc, caller), (state, facts.clone()));
+            visited.insert((pc, pos, caller), (state, facts.clone()));
         }
         if cells[pos].size == Cell::OPERAND {
             conflict(&mut cells, pos);
@@ -211,7 +252,8 @@ fn walk(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Result<Discovery>
             }
         };
         let end = pos + op.len;
-        if pos % cart.bank_size() + op.len > cart.bank_size()
+        if cart.offset(cart.project(pc + op.len as u32 - 1, facts.mmc)) != Some(end - 1)
+            || pos % cart.bank_size() + op.len > cart.bank_size()
             || (pos < cart.header().start && end > cart.header().start)
         {
             cells[pos].issue = Some("mapping_boundary");
@@ -222,14 +264,17 @@ fn walk(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Result<Discovery>
                 conflict(&mut cells, pos);
                 continue;
             }
-        } else if let Some(hit) = (pos + 1..end)
-            .find(|&i| cells[i].size != 0 || cells[i].issue == Some("conflicting_boundaries"))
-        {
+        } else if let Some(hit) = (pos + 1..end).find(|&i| {
+            cells[i].size != 0
+                || cells[i].manual
+                || cells[i].issue == Some("conflicting_boundaries")
+        }) {
             conflict(&mut cells, hit);
             cells[pos].issue = Some("conflicting_boundaries");
             continue;
         } else {
             cells[pos].state = state;
+            cells[pos].sa1 = facts.sa1;
             cells[pos].size = op.len as u8;
             cells[pos].issue = None;
             for c in &mut cells[pos + 1..end] {
@@ -237,10 +282,72 @@ fn walk(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Result<Discovery>
             }
         }
 
+        let sa1 = cart.mapper == "sa1";
+        let held = facts
+            .io
+            .get(&0x2200)
+            .is_none_or(|control| control & 0x20 != 0);
+        super::hardware::track(sa1, &mut edges, site, &mut facts, op, state);
+        let mmc = facts.mmc;
+        if sa1
+            && !facts.sa1
+            && held
+            && facts
+                .io
+                .get(&0x2200)
+                .is_some_and(|control| control & 0x20 == 0)
+        {
+            for (base, evidence) in [
+                (0x2203u16, "sa1_reset"),
+                (0x2205, "sa1_nmi"),
+                (0x2207, "sa1_irq"),
+            ] {
+                let (Some(&lo), Some(&hi)) = (facts.io.get(&base), facts.io.get(&(base + 1)))
+                else {
+                    continue;
+                };
+                let addr = u32::from(u16::from_le_bytes([lo, hi]));
+                let target = cart.project(addr, mmc);
+                let Some(p) = cart.offset(target) else {
+                    continue;
+                };
+                if cart.header().contains(&p) {
+                    continue;
+                }
+                cells[p].label = true;
+                edges.insert(Edge {
+                    source: site,
+                    target,
+                    kind: "sa1_launch",
+                    evidence,
+                });
+                let mut entry = if base == 0x2203 {
+                    Facts::reset()
+                } else {
+                    Facts::default()
+                };
+                entry.sa1 = true;
+                entry.mmc = mmc;
+                work.push(Work {
+                    pc: addr,
+                    state: if base == 0x2203 {
+                        State::emulation()
+                    } else {
+                        State::native()
+                    },
+                    facts: entry,
+                    caller: None,
+                });
+            }
+        }
         let mut edge = |target, kind, evidence| {
             edges.insert(Edge {
-                source: pc,
-                target,
+                source: site,
+                target: if kind == "candidate" {
+                    target
+                } else {
+                    cart.project(target, mmc)
+                },
                 kind,
                 evidence,
             });
@@ -301,11 +408,14 @@ fn walk(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Result<Discovery>
         }
         let indirect = matches!(op.addr, Addr::PointerX | Addr::Pointer | Addr::PointerLong);
         let mut targets = Vec::new();
-        if indirect {
+        let reviewed = cart.review.targets.get(&pos).filter(|_| indirect);
+        if let Some(set) = reviewed {
+            targets.extend(set);
+        } else if indirect {
             let (slot, entries) = pointers(cart, rom, pc, op, &next.facts);
             if let Some((base, n)) = slot {
                 edge(base, "data", "pointer");
-                if let Some(p) = cart.offset(base)
+                if let Some(p) = cart.offset(cart.project(base, mmc))
                     && p % cart.bank_size() + n <= cart.bank_size()
                 {
                     for c in &mut cells[p..p + n] {
@@ -346,12 +456,15 @@ fn walk(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Result<Discovery>
             work.push(fall);
         }
         for target in targets {
-            let Some(dest) = cart.offset(target).filter(|i| !cart.header().contains(i)) else {
+            let Some(dest) = cart
+                .offset(cart.project(target, mmc))
+                .filter(|i| !cart.header().contains(i))
+            else {
                 cells[pos].issue = Some("unmapped_target");
                 edge(target, "candidate", "unmapped_target");
                 continue;
             };
-            if cells[dest].pointer && cells[dest].observed == 0 {
+            if cells[dest].pointer && cells[dest].observed == 0 && !cells[dest].is_start() {
                 edge(target, "candidate", "pointer_overlap");
                 cells[pos].issue = Some("pointer_overlap");
                 continue;
@@ -362,7 +475,7 @@ fn walk(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Result<Discovery>
             if op.is_call() {
                 // A recursive entry already on this path cannot prove a new return.
                 let recursive = std::iter::successors(caller, |id| calls[*id].resume.caller)
-                    .any(|id| visited.contains_key(&(target, Some(id))));
+                    .any(|id| visited.contains_key(&(target, dest, Some(id))));
                 if recursive {
                     edge(target, "call", "recursive");
                     cells[pos].issue = Some("recursive_call");
@@ -375,7 +488,7 @@ fn walk(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Result<Discovery>
                     continue;
                 }
                 calls.push(Call {
-                    site: pc,
+                    site,
                     depth,
                     resume: next.clone(),
                     long: op.name == "jsl",
@@ -386,7 +499,13 @@ fn walk(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Result<Discovery>
             edge(
                 target,
                 if op.is_call() { "call" } else { "branch" },
-                if indirect { "pointer" } else { "direct" },
+                if reviewed.is_some() {
+                    "review"
+                } else if indirect {
+                    "pointer"
+                } else {
+                    "direct"
+                },
             );
             work.push(incoming);
         }
@@ -432,7 +551,7 @@ fn pointers(
         (op.value, 1)
     };
     let bytes = width * usize::from(count);
-    let Some(p) = cart.offset(base).filter(|p| {
+    let Some(p) = cart.offset(cart.project(base, facts.mmc)).filter(|p| {
         p % cart.bank_size() + bytes <= cart.bank_size()
             && !(*p < cart.header().end && *p + bytes > cart.header().start)
     }) else {

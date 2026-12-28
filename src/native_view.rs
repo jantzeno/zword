@@ -108,6 +108,7 @@ impl SweepImageInput {
 pub enum ImageSource {
     Native(PathBuf),
     SuperFx(PathBuf),
+    Sa1(PathBuf),
     /// V1 fileset view. The member subtype alone selects the decoder.
     Fileset {
         parent: PathBuf,
@@ -226,7 +227,9 @@ impl ImageSource {
                     crate::artifact::kind(&parent)? == crate::artifact::ArtifactKind::Snes,
                     "invalid SNES parent"
                 );
-                return Ok(if view.superfx {
+                return Ok(if view.sa1 {
+                    Self::Sa1(parent)
+                } else if view.superfx {
                     Self::SuperFx(parent)
                 } else {
                     Self::Native(parent)
@@ -346,6 +349,18 @@ impl ImageSource {
 
     pub fn open(&self) -> Result<Image> {
         match self {
+            Self::Sa1(path) => {
+                let mut f = File::open(path)?;
+                let len = f.metadata()?.len();
+                let cart = crate::snes::probe(&mut f, len)?
+                    .filter(|c| c.mapper == "sa1")
+                    .context("expected SA-1 cartridge")?;
+                let mut image = with_provenance(Image::open(path)?, path);
+                image.info = cart.image();
+                image.info.architecture = "sa1".into();
+                image.info.entry = None;
+                Ok(image)
+            }
             Self::SuperFx(path) => {
                 let mut f = File::open(path)?;
                 let len = f.metadata()?.len();
@@ -507,7 +522,7 @@ impl ImageSource {
                 (source.open()?, Some(ViewSelection::RawFirmware), Vec::new())
             }
             Self::DyldSparse { .. } => unreachable!("sparse view handled above"),
-            Self::Native(_) | Self::SuperFx(_) => (source.open()?, None, Vec::new()),
+            Self::Native(_) | Self::SuperFx(_) | Self::Sa1(_) => (source.open()?, None, Vec::new()),
         };
         let mut sources = Vec::with_capacity(1 + companions.len());
         sources.push(SourceIdentity {

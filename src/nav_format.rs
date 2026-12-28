@@ -188,6 +188,7 @@ pub(crate) fn open_analysis(root: &Path, snapshot: &Path) -> Result<Opened> {
 
 pub(crate) fn open_source(source: ImageSource) -> Result<Opened> {
     Ok(match source {
+        ImageSource::Sa1(_) => Opened::Unsupported("Use the SA-1 routine index".into()),
         ImageSource::SuperFx(_) => Opened::Unsupported("Use the Super FX routine index".into()),
         ImageSource::Native(path) => open_native(&path)?,
         ImageSource::MachoSlice { parent, index } => {

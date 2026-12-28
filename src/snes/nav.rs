@@ -19,9 +19,13 @@ use std::{
     path::Path,
 };
 
+pub(crate) mod pseudocode;
+
 pub struct Index {
+    rom: Vec<u8>,
     id: String,
     gsu: bool,
+    sa1: bool,
     cart: Cartridge,
     code: Discovery,
     entries: BTreeSet<usize>,
@@ -34,19 +38,37 @@ pub fn analyze(root: &Path, rom: &str, trace: Option<&str>) -> Result<Value> {
     let trace_path = trace
         .map(|id| store::open_snapshot_with_max_bytes(root, id, Some(view::TRACE_LIMIT)))
         .transpose()?;
-    let index = Index::build(rom, path.as_path(), trace_path.as_deref())?;
     let mut view = view::View {
         superfx: false,
+        sa1: false,
         rom: rom.into(),
         trace: trace.map(str::to_owned),
     };
+    let id = view.owner()?;
+    let mut index = Index::build(rom, path.as_path(), trace_path.as_deref(), None)?;
+    view::publish(root, &view)?;
+    if crate::annotations::revision(root, &id)? != 0 {
+        index = Index::open(root, &id)?.ok_or_else(|| anyhow::anyhow!("missing SNES analysis"))?;
+    }
     let mut answer = index.coverage();
-    answer["binary_id"] = json!(view::publish(root, &view)?);
+    answer["binary_id"] = json!(id);
     if index.cart.superfx() {
         view.superfx = true;
         answer["superfx_binary_id"] = json!(view::publish(root, &view)?);
         answer["superfx_instructions"] =
             json!(index.code.cells.iter().filter(|c| c.gsu.is_some()).count());
+    }
+    if index.cart.mapper == "sa1" {
+        view.sa1 = true;
+        answer["sa1_binary_id"] = json!(view::publish(root, &view)?);
+        answer["sa1_instructions"] = json!(
+            index
+                .code
+                .cells
+                .iter()
+                .filter(|c| c.sa1 && c.is_start())
+                .count()
+        );
     }
     answer["parent_binary_id"] = json!(rom);
     answer["trace_id"] = json!(trace);
@@ -57,8 +79,16 @@ fn label(offset: usize) -> String {
     format!("L{offset:06X}")
 }
 
-fn architecture(gsu: bool) -> &'static str {
-    if gsu { "superfx" } else { "65c816" }
+fn architecture(cart: &Cartridge, gsu: bool, sa1: bool) -> &'static str {
+    if cart.spc.is_some() {
+        "spc700"
+    } else if sa1 {
+        "sa1"
+    } else if gsu {
+        "superfx"
+    } else {
+        "65c816"
+    }
 }
 
 fn endpoints(cart: &Cartridge, e: &discovery::Edge) -> Option<(usize, usize)> {
@@ -88,41 +118,59 @@ impl Index {
         let n = meta.len();
         if !meta.is_file()
             || n > view::ROM_LIMIT
-            || (n > view::MAX_VIEW && !matches!(n % 32768, 0 | 512))
+            || (n > view::MAX_VIEW
+                && !(0x10200..=0x1ffff).contains(&n)
+                && !matches!(n % 32768, 0 | 512))
         {
             return Ok(None);
         }
         let path = store::open_snapshot_with_max_bytes(root, id, Some(view::ROM_LIMIT))?;
-        let gsu = if n <= view::MAX_VIEW {
+        let (gsu, sa1) = if n <= view::MAX_VIEW {
             let Some(v) = view::read(&path)? else {
                 return Ok(None);
             };
-            v.superfx
+            (v.superfx, v.sa1)
         } else {
-            false
+            (false, false)
         };
         if n > view::MAX_VIEW
             && crate::artifact::kind(&path)? != crate::artifact::ArtifactKind::Snes
         {
             return Ok(None);
         }
-        let (rom, trace) = view::inputs(root, path)?;
-        let mut index = Self::build(id, &rom, trace.as_deref())?;
+        let (rom, trace) = view::inputs(root, path.clone())?;
+        let mut index = Self::build(id, &rom, trace.as_deref(), Some((root, &path)))?;
         ensure!(!gsu || index.cart.superfx(), "expected Super FX cartridge");
         index.gsu = gsu;
+        ensure!(
+            !sa1 || index.cart.mapper == "sa1",
+            "expected SA-1 cartridge"
+        );
+        index.sa1 = sa1;
         Ok(Some(index))
     }
 
-    fn build(id: &str, path: &Path, trace: Option<&Path>) -> Result<Self> {
+    fn build(
+        id: &str,
+        path: &Path,
+        trace: Option<&Path>,
+        saved: Option<(&Path, &Path)>,
+    ) -> Result<Self> {
         let mut f = File::open(path)?;
         let length = f.metadata()?.len();
         let (report, raw) = super::read(&mut f, length)?;
-        let cart = report.cartridge;
+        let mut cart = report.cartridge;
         if let Some(reason) = cart.unsupported {
             anyhow::bail!("{reason}");
         }
-        let code = discovery::discover(&cart, &raw[cart.prefix_bytes..], trace)?;
-        Ok(Self::from_code(id, cart, code))
+        if let Some((root, recipe)) = saved {
+            let rom = &raw[cart.prefix_bytes..];
+            super::review::load(root, recipe, None, &mut cart, rom)?;
+        }
+        let code = discovery::discover(&cart, &raw[cart.prefix_bytes..][..cart.rom_bytes], trace)?;
+        let mut index = Self::from_code(id, cart, code);
+        index.rom = raw.into_iter().skip(index.cart.prefix_bytes).collect();
+        Ok(index)
     }
 
     fn from_code(id: &str, cart: Cartridge, code: Discovery) -> Self {
@@ -140,8 +188,9 @@ impl Index {
             if !code.cells[a].is_start() || !code.cells[b].is_start() {
                 continue;
             }
-            if matches!(e.kind, "call" | "entry" | "launch")
-                || (e.kind == "branch" && matches!(e.evidence, "pointer" | "observed"))
+            if matches!(e.kind, "call" | "entry" | "launch" | "sa1_launch")
+                || (e.kind == "branch"
+                    && matches!(e.evidence, "pointer" | "observed" | "review" | "gsu_review"))
             {
                 entries.insert(b);
             } else if matches!(e.kind, "branch" | "next" | "resume") {
@@ -174,8 +223,10 @@ impl Index {
             }
         }
         Self {
+            rom: vec![],
             id: id.to_string(),
             gsu: false,
+            sa1: false,
             cart,
             code,
             entries,
@@ -193,7 +244,7 @@ impl Index {
         }
     }
     fn visible(&self, i: usize) -> bool {
-        self.code.cells[i].gsu.is_some() == self.gsu
+        self.code.cells[i].gsu.is_some() == self.gsu && self.code.cells[i].sa1 == self.sa1
     }
     fn entries(&self) -> impl Iterator<Item = usize> + '_ {
         self.entries.iter().copied().filter(|&i| self.visible(i))
@@ -204,15 +255,23 @@ impl Index {
         }
         self.owners.get(&pos).copied().flatten()
     }
+    fn name(&self, i: usize) -> String {
+        self.cart
+            .review
+            .names
+            .get(&i)
+            .cloned()
+            .unwrap_or_else(|| label(i))
+    }
     fn row(&self, i: usize) -> Value {
-        json!({"address":hex(self.cart.canonical(i).into()),"name":label(i),"rom_offset":i,
-            "architecture":architecture(self.code.cells[i].gsu.is_some()),"file_offset":self.cart.prefix_bytes+i,"name_inferred_from":"rom_offset",
-            "evidence":if self.code.cells[i].observed!=0 {"observed"}else{"inferred"},
-            "code_bytes":self.lengths[&i],"extent":"reachable_instructions","decompilable":false})
+        json!({"address":hex(self.cart.canonical(i).into()),"name":self.name(i),"stable_label":label(i),"comment":self.cart.review.comments.get(&i),"rom_offset":i,
+            "architecture":architecture(&self.cart,self.code.cells[i].gsu.is_some(),self.code.cells[i].sa1),"file_offset":self.cart.prefix_bytes+i,"name_inferred_from":if self.cart.review.names.contains_key(&i){"review"}else{"rom_offset"},
+            "evidence":if self.code.cells[i].observed!=0 {"observed"}else if self.code.cells[i].manual{"review"}else{"inferred"},
+            "code_bytes":self.lengths[&i],"extent":"reachable_instructions","decompilable":self.cart.spc.is_none() && self.code.cells[i].gsu.is_none()})
     }
     fn base(&self) -> Value {
-        json!({"status":"partial","source":"snes_discovery","binary_id":self.id,
-            "architecture":architecture(self.gsu),"limit_reached":self.code.limited})
+        json!({"status":"partial","source":"snes_discovery","binary_id":self.id,"revision":self.cart.review.revision,
+            "architecture":architecture(&self.cart,self.gsu,self.sa1),"limit_reached":self.code.limited})
     }
     pub fn coverage(&self) -> Value {
         let mut answer = self.base();
@@ -220,7 +279,7 @@ impl Index {
         let mut bytes = 0;
         let mut observed = 0;
         for c in &self.code.cells {
-            if c.is_start() && c.gsu.is_some() == self.gsu {
+            if c.is_start() && c.gsu.is_some() == self.gsu && c.sa1 == self.sa1 {
                 instructions += 1;
                 bytes += usize::from(c.size);
                 observed += usize::from(c.observed != 0);
@@ -229,7 +288,7 @@ impl Index {
         answer["coverage"] = json!({"functions":self.entries().count(),"instructions":instructions,
             "observed_starts":observed,"inferred_starts":instructions-observed,
             "code_bytes":bytes,"rom_bytes":self.cart.rom_bytes,
-            "unresolved_transfers":self.code.edges.iter().filter(|e|e.kind=="candidate" && e.evidence.starts_with("gsu")==self.gsu).count()});
+            "unresolved_transfers":self.code.edges.iter().filter(|e|e.kind=="candidate" && self.source_visible(e)).count()});
         answer
     }
 
@@ -258,6 +317,38 @@ impl Index {
         Ok(out)
     }
 
+    fn source_visible(&self, e: &discovery::Edge) -> bool {
+        self.gsu == e.evidence.starts_with("gsu")
+            && self
+                .offset(e.source.into())
+                .is_some_and(|p| self.visible(p))
+    }
+
+    pub fn candidates(&self, offset: usize, limit: usize) -> Result<Value> {
+        let edges = self
+            .code
+            .edges
+            .iter()
+            .filter(|e| e.kind == "candidate" && self.source_visible(e));
+        let sites: BTreeSet<_> = edges
+            .clone()
+            .filter_map(|e| self.offset(e.source.into()))
+            .collect();
+        let transfers = edges.map(|e| {
+            let pointer = e.evidence == "pointer_location";
+            let pos=self.offset(e.source.into());
+            let observed=pos.is_some_and(|i|self.code.cells[i].observed!=0);
+            json!({"site":hex(e.source.into()),"reason":e.evidence,"kind":"transfer","rom_offset":pos,"observed":observed,
+                "pointer":pointer.then(||hex(e.target.into())),
+                "target":(!pointer && !matches!(e.evidence,"gsu_register"|"spc_indirect")).then(||hex(e.target.into()))})
+        });
+        let issues=self.code.cells.iter().enumerate().filter_map(|(p,c)|{
+            let reason=c.issue?;
+            (self.visible(p) && !sites.contains(&p)).then(||json!({"site":hex(self.cart.canonical(p).into()),"kind":"issue","reason":reason,"rom_offset":p,"observed":c.observed!=0}))
+        });
+        self.page("candidates", offset, limit, transfers.chain(issues))
+    }
+
     pub fn list(&self, listing: &FunctionListing) -> Result<Value> {
         let from = listing
             .from
@@ -278,7 +369,7 @@ impl Index {
 
     pub fn query(&self, q: &lookup::FunctionQuery, offset: usize, limit: usize) -> Result<Value> {
         let matches = |i: usize| {
-            let name = label(i);
+            let name = self.name(i);
             q.address.is_none_or(|v| self.offset(v) == Some(i))
                 && q.containing
                     .is_none_or(|v| self.offset(v).and_then(|n| self.owner(n)) == Some(i))
@@ -286,14 +377,14 @@ impl Index {
                     .is_none_or(|s| s == lookup::FunctionStatus::Partial)
                 && q.name.as_ref().is_none_or(|a| {
                     if q.ignore_case {
-                        a.eq_ignore_ascii_case(&name)
+                        a.eq_ignore_ascii_case(&name) || a.eq_ignore_ascii_case(&label(i))
                     } else {
-                        a == &name
+                        a == &name || a == &label(i)
                     }
                 })
                 && q.name_contains.as_ref().is_none_or(|v| {
                     if q.ignore_case {
-                        name.contains(&v.to_ascii_uppercase())
+                        name.to_ascii_uppercase().contains(&v.to_ascii_uppercase())
                     } else {
                         name.contains(v)
                     }
@@ -319,11 +410,18 @@ impl Index {
             limit,
             self.entries()
                 .filter(|&i| {
-                    if query.contains {
-                        label(i).contains(&needle)
-                    } else {
-                        label(i) == needle
-                    }
+                    [self.name(i), label(i)].iter().any(|name| {
+                        let name = if query.ignore_case {
+                            name.to_ascii_uppercase()
+                        } else {
+                            name.clone()
+                        };
+                        if query.contains {
+                            name.contains(&needle)
+                        } else {
+                            name == needle
+                        }
+                    })
                 })
                 .map(|i| self.row(i)),
         )
@@ -352,13 +450,39 @@ impl Index {
         offset: usize,
         limit: usize,
     ) -> Result<Value> {
+        if direction == "references" && !self.gsu {
+            let reg = match subject {
+                Subject::Address(v) => u32::try_from(*v).ok().and_then(|pc| self.cart.register(pc)),
+                Subject::Name(n) => Some(n.clone()),
+            };
+            if let Some(name) = reg {
+                let refs = self.code.edges.iter().filter(|e| {
+                    e.kind == "hardware"
+                        && self.source_visible(e)
+                        && self.cart.register(e.target).as_deref() == Some(&name)
+                });
+                if refs.clone().next().is_some() || matches!(subject, Subject::Address(_)) {
+                    return self.page(direction,offset,limit,refs.map(|e|{
+                        let owner=self.cart.offset(e.source).and_then(|p|self.owner(p));
+                        json!({"site":hex(e.source.into()),"target":hex(e.target.into()),"name":name,"kind":"hardware","access":e.evidence,"function":owner.map(|p|self.row(p))})
+                    }));
+                }
+            }
+        }
         let target = match subject {
             Subject::Address(v) => self.offset(*v),
             Subject::Name(name) => name
                 .strip_prefix('L')
                 .filter(|s| s.len() == 6)
                 .and_then(|s| usize::from_str_radix(s, 16).ok())
-                .filter(|&p| p < self.cart.rom_bytes && self.code.cells[p].label),
+                .filter(|&p| p < self.cart.rom_bytes && self.code.cells[p].label)
+                .or_else(|| {
+                    self.cart
+                        .review
+                        .names
+                        .iter()
+                        .find_map(|(&i, n)| (n == name).then_some(i))
+                }),
         };
         let Some(target) = target.filter(|&i| self.owner(i).is_none_or(|p| self.visible(p))) else {
             return Ok(json!({"status":"not_found","binary_id":self.id,"source":"snes_discovery"}));
@@ -366,7 +490,10 @@ impl Index {
         let mut groups = BTreeMap::<usize, BTreeSet<u32>>::new();
         let mut refs = Vec::new();
         for edge in &self.code.edges {
-            if !matches!(edge.kind, "call" | "branch" | "data" | "launch") {
+            if !matches!(
+                edge.kind,
+                "call" | "branch" | "data" | "launch" | "sa1_launch"
+            ) {
                 continue;
             }
             let Some((a, b)) = endpoints(&self.cart, edge) else {
@@ -407,7 +534,7 @@ impl Index {
                 refs.into_iter().map(|(e, f)| {
                     json!({
                         "site":hex(e.source.into()),"target":hex(e.target.into()),"kind":e.kind,
-                        "source_architecture":architecture(e.evidence.starts_with("gsu")),"target_architecture":architecture(e.evidence.starts_with("gsu")||e.kind=="launch"),"evidence":e.evidence,"function":f.map(|i|self.row(i))
+                        "source_architecture":architecture(&self.cart,e.evidence.starts_with("gsu"),self.cart.offset(e.source).is_some_and(|i|self.code.cells[i].sa1)),"target_architecture":architecture(&self.cart,e.evidence.starts_with("gsu")||e.kind=="launch",self.cart.offset(e.target).is_some_and(|i|self.code.cells[i].sa1)),"evidence":e.evidence,"function":f.map(|i|self.row(i))
                     })
                 }),
             )?

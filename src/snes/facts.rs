@@ -35,6 +35,8 @@ enum Saved {
 
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub(super) struct Facts {
+    pub sa1: bool,
+    pub mmc: Option<[Option<u8>; 4]>,
     pub a: Value,
     b: Option<u8>,
     pub x: Value,
@@ -44,6 +46,7 @@ pub(super) struct Facts {
     pub pbr: Option<u8>,
     pub r15_low: Option<u8>,
     pub store: Option<(u16, Value)>,
+    pub io: std::collections::BTreeMap<u16, u8>,
     ram: Vec<(u32, u16)>,
     high: Option<(u16, u8)>,
     comparison: Option<(&'static str, u16)>,
@@ -52,6 +55,12 @@ pub(super) struct Facts {
 }
 
 impl Facts {
+    pub fn manual(sa1: bool) -> Self {
+        Self {
+            sa1,
+            ..Default::default()
+        }
+    }
     pub fn reset() -> Self {
         Self {
             dp: Some(0),
@@ -91,6 +100,14 @@ impl Facts {
         if self.store != other.store {
             self.store = None;
         }
+        if self.mmc != other.mmc {
+            let a = self.mmc.unwrap_or([Some(0), Some(1), Some(2), Some(3)]);
+            let b = other.mmc.unwrap_or([Some(0), Some(1), Some(2), Some(3)]);
+            self.mmc = Some(std::array::from_fn(
+                |i| if a[i] == b[i] { a[i] } else { None },
+            ));
+        }
+        self.io.retain(|k, v| other.io.get(k) == Some(v));
         self.ram.retain(|entry| other.ram.contains(entry));
         if self.high != other.high {
             self.high = None;
@@ -234,7 +251,7 @@ impl Facts {
         if let Some((_, v)) = self.ram.iter().find(|(p, _)| *p == address) {
             return Some(*v);
         }
-        let pos = cart.offset(address)?;
+        let pos = cart.offset(cart.project(address, self.mmc))?;
         if pos % cart.bank_size() + 2 > cart.bank_size() || cart.header().contains(&pos) {
             return None;
         }

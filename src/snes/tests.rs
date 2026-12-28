@@ -325,3 +325,65 @@ fn xba_and_tcd_restore_direct_page_in_narrow_mode() {
     }
     assert_eq!(facts.dp, Some(0x1234));
 }
+
+#[test]
+fn sa1_super_mmc_projection_keeps_ram_and_unknown_banks_unmapped() {
+    let mut raw = rom(128);
+    raw[0x7fd5..0x7fd7].copy_from_slice(&[0x23, 0x34]);
+    let cart = probe(&mut Cursor::new(&raw), raw.len() as u64)
+        .unwrap()
+        .unwrap();
+    assert_eq!(cart.mapper, "sa1");
+    for p in (0..raw.len()).step_by(BANK) {
+        assert_eq!(cart.offset(cart.canonical(p)), Some(p));
+    }
+    for (pc, offset) in [
+        (0x008000, 0),
+        (0x208000, 0x100000),
+        (0x808000, 0x200000),
+        (0xa08000, 0x300000),
+    ] {
+        assert_eq!(cart.offset(pc), Some(offset));
+    }
+    let regs = Some([Some(0x82), Some(0), None, Some(3)]);
+    for (pc, offset) in [(0x018001, 0x208001), (0xd00010, 0x10), (0x208000, 0x100000)] {
+        assert_eq!(cart.offset(cart.project(pc, regs)), Some(offset));
+    }
+    for pc in [0x400000, 0x7e8000, 0x003000, 0xe00000, 0x808000] {
+        assert_eq!(cart.offset(cart.project(pc, regs)), None);
+    }
+}
+
+#[test]
+fn spc700_operand_lengths_and_wrapping_branches() {
+    let lengths = [
+        "1123231223323131",
+        "2123233231221133",
+        "1123231223323132",
+        "2123233231221123",
+        "1123231223323132",
+        "2123233231221133",
+        "1123231223323131",
+        "2123233231221121",
+        "1123231223323213",
+        "2123233231221111",
+        "1123231223323211",
+        "2123233231221111",
+        "1123231223323211",
+        "2123233222221131",
+        "1123231223323111",
+        "2123233222321121",
+    ];
+    for code in 0..=255u8 {
+        let b = [code, 0x80, 0x12];
+        let op = super::spc::decode(&b, 0).unwrap();
+        let n =
+            (lengths[usize::from(code >> 4)].as_bytes()[usize::from(code & 15)] - b'0') as usize;
+        assert_eq!(op.len, n, "opcode {code:x}");
+        assert!(super::spc::decode(&b[..n - 1], 0).is_err());
+    }
+    assert_eq!(
+        super::spc::decode(&[0x2f, 0xfd], 0).unwrap().target,
+        Some(0xffff)
+    );
+}

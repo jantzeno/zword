@@ -5442,7 +5442,11 @@ fn lift_function_with_layers(
                             }
                         }
                     } else {
-                        opaque(record, "unsupported instruction architecture")
+                        if graph.format == crate::snes::FORMAT && graph.architecture == "65c816" {
+                            crate::snes::nav::pseudocode::lift(record)
+                        } else {
+                            opaque(record, "unsupported instruction architecture")
+                        }
                     };
                     if lifted.status == LiftStatus::Partial {
                         let go = (schema_version >= GO_CALL_IR_SCHEMA_VERSION)

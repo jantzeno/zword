@@ -11,12 +11,15 @@ mod export;
 mod facts;
 mod graphics;
 pub(crate) mod gsu;
+pub(crate) mod hardware;
 mod mapping;
 pub mod nav;
+pub mod review;
+pub(crate) mod spc;
 mod trace;
 pub(crate) mod view;
 
-pub use export::export;
+pub use export::{export, export_at};
 
 pub(crate) const FORMAT: &str = "snes";
 const BANK: usize = 0x8000;
@@ -33,6 +36,10 @@ pub struct Vector {
 
 #[derive(Debug, Serialize)]
 pub struct Cartridge {
+    #[serde(skip)]
+    review: review::Review,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spc: Option<spc::Registers>,
     pub title: String,
     pub mapper: &'static str,
     pub map_mode: u8,
@@ -66,6 +73,14 @@ pub struct Report {
 pub(crate) fn probe(file: &mut (impl Read + Seek), length: u64) -> io::Result<Option<Cartridge>> {
     if length > (MAX_ROM + 512) as u64 {
         return Ok(None);
+    }
+    if (0x10200..=0x1ffff).contains(&length) {
+        let mut h = [0; 256];
+        file.rewind()?;
+        file.read_exact(&mut h)?;
+        if let Some(cart) = spc::header(&h) {
+            return Ok(Some(cart));
+        }
     }
     let prefix = length as usize % BANK;
     let size = length as usize - prefix;
@@ -116,6 +131,7 @@ pub(crate) fn probe(file: &mut (impl Read + Seek), length: u64) -> io::Result<Op
         }
         let unsupported = match (mapper, mode, h[22]) {
             ("hirom", 0x21 | 0x31, 0..=2) => None,
+            ("lorom", 0x23, 0x34 | 0x35) => None,
             ("lorom", 0x20 | 0x30, 0x13..=0x15 | 0x1a) if size <= 0x200000 => None,
             (_, _, 0x13..=0x15 | 0x1a) => Some("Super FX disassembly is unsupported"),
             (_, 0x20 | 0x30 | 0x53, 0..=2) => None,
@@ -141,6 +157,8 @@ pub(crate) fn probe(file: &mut (impl Read + Seek), length: u64) -> io::Result<Op
         })
         .collect();
         found = Some(Cartridge {
+            spc:None,
+            review:Default::default(),
             title: h[..21]
                 .iter()
                 .map(|&b| {
@@ -153,7 +171,7 @@ pub(crate) fn probe(file: &mut (impl Read + Seek), length: u64) -> io::Result<Op
                 .collect::<String>()
                 .trim_end()
                 .into(),
-            mapper,
+            mapper:if mode==0x23 && unsupported.is_none(){"sa1"}else{mapper},
             map_mode: mode,
             fast_rom: mode!=0x53 && mode & 0x10 != 0,
             mapping_warning:(mode==0x53).then_some("Nonstandard map byte $53. LoROM inferred from header, declared size and payload checksum."),
@@ -180,6 +198,16 @@ pub(crate) fn read(file: &mut (impl Read + Seek), length: u64) -> Result<(Report
     let mut bytes = vec![0; length as usize];
     file.read_exact(&mut bytes)?;
     ensure!(file.read(&mut [0])? == 0, "cartridge length changed");
+    if cartridge.spc.is_some() {
+        return Ok((
+            Report {
+                cartridge,
+                computed_checksum: 0,
+                checksum_valid: false,
+            },
+            bytes,
+        ));
+    }
     let rom = &bytes[cartridge.prefix_bytes..];
     let mut computed_checksum = 0u16;
     let bank_size = cartridge.bank_size();

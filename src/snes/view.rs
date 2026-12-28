@@ -18,8 +18,27 @@ pub(super) const MAX_VIEW: u64 = 512;
 pub(crate) struct View {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub superfx: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sa1: bool,
     pub rom: String,
     pub trace: Option<String>,
+}
+
+impl View {
+    pub(super) fn owner(&self) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        let mut bytes = MAGIC.to_vec();
+        serde_json::to_writer(
+            &mut bytes,
+            &Self {
+                superfx: false,
+                sa1: false,
+                rom: self.rom.clone(),
+                trace: self.trace.clone(),
+            },
+        )?;
+        Ok(format!("{:x}", Sha256::digest(bytes)))
+    }
 }
 
 pub(crate) fn read(path: &Path) -> Result<Option<View>> {
@@ -34,6 +53,7 @@ pub(crate) fn read(path: &Path) -> Result<Option<View>> {
     };
     ensure!(bytes.len() as u64 <= MAX_VIEW, "oversized SNES view");
     let view: View = serde_json::from_slice(payload)?;
+    ensure!(!(view.sa1 && view.superfx), "invalid processor selection");
     store::validate_binary_id(&view.rom)?;
     if let Some(id) = &view.trace {
         store::validate_binary_id(id)?;

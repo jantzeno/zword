@@ -15,9 +15,9 @@ python3 -B benchmarks/replay/snes-discovery/replay.py target/debug/zword /path/t
 Supply a cartridge tree, a single hardware directory or a parent with a
 `ROMS` subdirectory. The harness searches recursively for `.sfc` and
 `.smc` files, ignoring symbolic links and unrelated files. Headers select
-the hardware family independently of directory names. Expected unsupported
-SA-1 cartridges are counted separately. Other unsupported inputs fail. The harness uses a temporary
-store and build directory. It reports aggregate results without filenames,
+the hardware family independently of directory names. The harness checks
+the secondary CPU view for SA-1 cartridges. Unsupported inputs fail.
+The harness uses a temporary store and build directory. It reports aggregate results without filenames,
 titles, hashes or individual cartridge measurements.
 
 Each run checks header and checksum validity, byte accounting, reset
@@ -26,6 +26,11 @@ rebuild including any copier prefix. Copies with the same payload must
 produce the same CPU instruction boundaries. For mixed projects it also
 checks the processor selected by each view and follows a launch reference
 between processors.
+
+To include sound snapshots, add `--snapshots /path/to/snapshots`. This
+requires `wla-spc700`. The harness recursively checks `.spc` files in that
+directory, compares discovered and exported instruction counts, and
+verifies that the rebuilt file includes all original metadata.
 
 ## Optional reference comparison
 

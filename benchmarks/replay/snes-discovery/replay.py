@@ -88,15 +88,13 @@ def listing(project, rom, size=32768):
     return starts
 
 
-def cartridges(root):
-    nested = root / 'ROMS'
-    folder = nested if nested.is_dir() and not nested.is_symlink() else root
+def inputs(folder, extensions):
     def fail(error):
         raise ValueError('cannot enumerate input directory') from error
     for directory, subdirs, files in os.walk(folder, onerror=fail, followlinks=False):
         for name in files:
             path = Path(directory) / name
-            if path.suffix.lower() in ('.sfc', '.smc') and not path.is_symlink() and path.is_file():
+            if path.suffix.lower() in extensions and not path.is_symlink() and path.is_file():
                 yield path
 
 
@@ -140,7 +138,7 @@ def check_graphics(run, path, project, summary):
     raise ValueError('no launch with a resolved caller and graphics entry')
 
 
-def replay(cli, root, tmp, ref, save_trace):
+def replay(cli, root, tmp, ref, save_trace, snapshots):
     def run(*args):
         out = subprocess.run([cli, *args], cwd=tmp, capture_output=True, text=True)
         require(out.returncode == 0, f'{args[0]} failed')
@@ -164,8 +162,10 @@ def replay(cli, root, tmp, ref, save_trace):
                 check_graphics(run, path, project, summary)
             return starts, summary
 
-    files = sorted(cartridges(root))
-    rebuilt, skipped = Counter(), Counter()
+    nested = root / 'ROMS'
+    folder = nested if nested.is_dir() and not nested.is_symlink() else root
+    files = sorted(inputs(folder, ('.sfc', '.smc')))
+    rebuilt = Counter()
     require(files, 'no cartridge files found')
     if ref:
         selected, project = (p.resolve() for p in ref)
@@ -176,11 +176,13 @@ def replay(cli, root, tmp, ref, save_trace):
         require(info['kind'] == 'snes' and info['snes']['checksum_valid'],
                 f'input {number} failed header or checksum validation')
         family = hardware(info['snes'])
-        if info['snes'].get('unsupported'):
-            require(family == 'SA-1', f'input {number} unexpectedly unsupported')
-            require(not ref or path != selected, 'reference input unsupported')
-            skipped[family] += 1
-            continue
+        require(not info['snes'].get('unsupported'), f'input {number} unexpectedly unsupported')
+        if family == 'SA-1':
+            saved = run('snes-analyze', path)
+            secondary = run('function-coverage', saved['sa1_binary_id'])
+            require(secondary['architecture'] == 'sa1', 'wrong SA-1 view')
+            require(secondary['coverage']['instructions'] == saved['sa1_instructions'],
+                    'SA-1 discovery differs between views')
         raw = path.read_bytes()
         offset = info['snes']['prefix_bytes']
         prefix, rom = raw[:offset], raw[offset:]
@@ -207,19 +209,36 @@ def replay(cli, root, tmp, ref, save_trace):
                     'save trace outside the input and reference directories')
             with save_trace.open('xb') as out:
                 out.write(trace.read_bytes())
-    for family in sorted(rebuilt.keys() | skipped.keys()):
-        print(f'{family}  {rebuilt[family]} rebuilt, {skipped[family]} expected unsupported')
+    for family in sorted(rebuilt):
+        print(f'{family}  {rebuilt[family]} rebuilt')
     print(sum(rebuilt.values()), 'input files rebuilt byte for byte')
+
+    if snapshots:
+        captures = sorted(inputs(snapshots, ('.spc',)))
+        require(captures, 'no SPC snapshots found')
+        for path in captures:
+            saved = run('snes-analyze', path.resolve())
+            require(saved['architecture'] == 'spc700', 'wrong snapshot architecture')
+            with TemporaryDirectory(dir=tmp) as work:
+                sound = Path(work) / 'sound'
+                summary = run('snes-export', saved['binary_id'], '--output', sound)
+                require(summary['instructions'] == saved['coverage']['instructions'],
+                        'SPC instruction counts disagree')
+                subprocess.run(['make', '-s'], cwd=sound, check=True)
+                require((sound / 'snapshot.spc').read_bytes() == path.read_bytes(),
+                        'snapshot rebuild differs')
+        print(len(captures), 'SPC snapshots rebuilt byte for byte')
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('cli', type=Path)
     parser.add_argument('snes_directory', type=Path)
+    parser.add_argument('--snapshots', type=Path, help='also replay a local SPC directory')
     parser.add_argument('--reference', type=Path, nargs=2, metavar=('INPUT', 'PROJECT'))
     parser.add_argument('--save-trace', type=Path, help='keep normalized states at a new TSV path')
     args = parser.parse_args()
     if args.save_trace and not args.reference:
         parser.error('--save-trace requires --reference')
     with TemporaryDirectory(prefix='zword-snes-') as tmp:
-        replay(args.cli.resolve(), args.snes_directory.resolve(), Path(tmp), args.reference, args.save_trace)
+        replay(args.cli.resolve(), args.snes_directory.resolve(), Path(tmp), args.reference, args.save_trace, args.snapshots)

@@ -325,7 +325,7 @@ fn mark(d: &mut Discovery, p: usize, op: gsu::Op) -> bool {
     }
     if let Some(delta) = d.cells[p..p + n]
         .iter()
-        .position(|c| c.size != 0 || c.pointer || c.issue.is_some())
+        .position(|c| c.manual || c.size != 0 || c.pointer || c.issue.is_some())
     {
         conflict(&mut d.cells, p + delta);
         if d.cells[p].size == 0 {
@@ -349,6 +349,18 @@ pub(super) fn discover(cart: &Cartridge, rom: &[u8], d: &mut Discovery) {
         .filter(|e| e.kind == "launch")
         .map(|e| (e.target, Registers::default(), true))
         .collect();
+    for (pc, _, mode) in cart.review.entries() {
+        if let Some(mode) = mode {
+            work.push_front((
+                pc,
+                Registers {
+                    mode,
+                    ..Default::default()
+                },
+                true,
+            ));
+        }
+    }
     let mut seen = BTreeMap::new();
     let mut budget = crate::discovery::DiscoveryLimits::default().max_candidates;
     while let Some((pc, mut regs, label)) = work.pop_front() {
@@ -360,6 +372,12 @@ pub(super) fn discover(cart: &Cartridge, rom: &[u8], d: &mut Discovery) {
         let Some(pos) = cart.gsu_offset(pc) else {
             continue;
         };
+        if d.cells[pos].manual {
+            let Some(mode) = d.cells[pos].gsu else {
+                continue;
+            };
+            regs.mode = mode;
+        }
         d.cells[pos].label |= label;
         if let Some(old) = seen.get_mut(&pc) {
             let old: &mut Registers = old;
@@ -435,7 +453,23 @@ pub(super) fn discover(cart: &Cartridge, rom: &[u8], d: &mut Discovery) {
             kind: "next",
             evidence: "gsu_delay",
         });
-        if let Some(dest) = target.filter(|&v| cart.gsu_offset(v).is_some()) {
+        if target.is_none()
+            && let Some(set) = cart.review.targets.get(&pos)
+        {
+            for &dest in set {
+                let mut incoming = regs;
+                if linked {
+                    incoming.caller = Some((pc, bank_pc(pc, continuation)));
+                }
+                d.edges.insert(Edge {
+                    source: pc,
+                    target: dest,
+                    kind: if linked { "call" } else { "branch" },
+                    evidence: "gsu_review",
+                });
+                work.push_back((dest, incoming, true));
+            }
+        } else if let Some(dest) = target.filter(|&v| cart.gsu_offset(v).is_some()) {
             let kind = if linked {
                 regs.caller = Some((pc, bank_pc(pc, continuation)));
                 "call"

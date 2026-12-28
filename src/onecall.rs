@@ -7045,7 +7045,21 @@ fn decompile_function(
     // its candidate's mode to the analysis.
     let mut index_arm_mode = None;
     // An image opened to find a declared start, handed to the analysis.
-    let mut declared = match (subject, options.assume_entry, options.tables_first) {
+    let mut snes_quick = None;
+    if let Some(index) = crate::snes::nav::Index::open(session.root, session.binary_id)? {
+        let Some((row, quick)) = index.quick(session.root, subject)? else {
+            return Ok(session.unsupported(
+                "Select a discovered 65C816 routine. Use snes-refine to add an entry.",
+            ));
+        };
+        function_row = row;
+        snes_quick = Some(quick);
+    }
+    let mut declared = match (
+        subject,
+        options.assume_entry,
+        options.tables_first && snes_quick.is_none(),
+    ) {
         (Subject::Address(address), false, true) => session.table_entry(*address)?,
         _ => None,
     };
@@ -7055,6 +7069,10 @@ fn decompile_function(
     let mut uniform_mode = None;
     let mut assumed_mode = false;
     let entry = match (subject, options.assume_entry) {
+        _ if snes_quick.is_some() => {
+            address_match = Some("snes_discovery");
+            snes_quick.as_ref().unwrap().address
+        }
         (Subject::Address(address), true) => {
             address_match = Some("assumed_entry");
             uniform_mode = uniform_index_arm_mode(session, *address)?;
@@ -7209,6 +7227,9 @@ fn decompile_function(
     };
     let mut entry = entry;
     let quick = loop {
+        if let Some(quick) = snes_quick.take() {
+            break quick;
+        }
         let mut declared = declared.take();
         let (outcome, _) = decompile_at(
             session.root,

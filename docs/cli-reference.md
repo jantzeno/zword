@@ -98,7 +98,9 @@ zword xref-from <binary-id> 0xADDRESS <graph-artifact-id> [--store DIR] [--offse
 zword read-native-bytes <binary-id> 0xADDRESS [--store DIR] [--length N] [--allow-short]
 zword instructions-at <binary-id> 0xADDRESS [--store DIR] [--count N] [--snes-mode MODE]
 zword snes-analyze <file-or-binary-id> [--trace states.tsv] [--store DIR]
-zword snes-export <file-or-binary-id> --output DIR [--store DIR] [--trace states.tsv]
+zword snes-candidates <binary-id> [--offset N] [--limit N] [--store DIR]
+zword snes-refine <view-id> --edits JSON [--expected-revision N] [--store DIR]
+zword snes-export <file-or-binary-id> --output DIR [--store DIR] [--trace states.tsv | --revision N]
 zword catalog [--binary-id ID] [--store DIR] [--offset N] [--limit N]
 zword strings-build <binary-id> [--store DIR]
 zword strings <binary-id> [--index-id ID] [--query TEXT] [--ignore-case] [--min-length N] [--encoding ascii|utf8|utf16le] [--section NAME] [--address 0xADDRESS] [--store DIR] [--offset N] [--limit N]
@@ -226,8 +228,11 @@ assumes nothing and names every value a function leaves outside D0. See
 A [SNES cartridge](snes.md) supports inspection, mapped reads and
 65C816 instruction windows. Routine and reference commands use static
 discovery by default. Use `snes-analyze` to save a view with optional CPU
-trace evidence and to get a separate `superfx_binary_id` for Super FX
-cartridges. Use `snes-export` to write a standalone WLA-DX project to a new directory.
+trace evidence. It returns a separate processor ID for Super FX or SA-1.
+Use `snes-candidates` to inspect unresolved transfers and `snes-refine` to
+record decisions on the saved view. Use `decompile` for partial 65C816
+pseudocode. Standalone SPC snapshots support SPC700 disassembly and
+navigation. Use `snes-export` to write a WLA-DX project to a new directory.
 
 A Game Boy Advance ROM opens directly with `inspect`, `decompile` and the sweep
 commands. Use `firmware select` to map code the program copies to work RAM

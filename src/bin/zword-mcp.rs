@@ -2994,6 +2994,21 @@ struct Zword {
 }
 
 #[derive(Deserialize, JsonSchema)]
+struct SnesCandidatesRequest {
+    binary_id: String,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SnesRefineRequest {
+    binary_id: String,
+    /// Each edit has a key and kind. Use entry, target, data, table, map, label, comment or remove. Addresses are hex strings.
+    edits: Vec<Value>,
+    expected_revision: Option<u64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct SnesAnalyzeRequest {
     /// Imported cartridge snapshot.
     binary_id: String,
@@ -6244,7 +6259,7 @@ impl Zword {
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Save SNES routine and reference discovery for an imported cartridge, optionally using an imported trace. Use binary_id for the CPU and superfx_binary_id for Super FX navigation and instructions."
+        description = "Save SNES routine and reference discovery for an imported cartridge, optionally using an imported trace. Select binary_id for the main CPU or SPC700, superfx_binary_id for Super FX or sa1_binary_id for SA-1."
     )]
     async fn snes_analyze(
         &self,
@@ -6259,6 +6274,53 @@ impl Zword {
                     &state.store,
                     &request.binary_id,
                     request.trace_id.as_deref(),
+                )
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        annotations(read_only_hint = true, open_world_hint = false),
+        description = "Page through unresolved SNES transfers and discovery issues."
+    )]
+    async fn snes_candidates(
+        &self,
+        Parameters(r): Parameters<SnesCandidatesRequest>,
+    ) -> CallToolResult {
+        self.run(
+            Lane::Heavy,
+            None,
+            Some(r.binary_id.clone()),
+            move |state, _| {
+                zword::snes::nav::Index::open(&state.store, &r.binary_id)?
+                    .ok_or_else(|| anyhow::anyhow!("expected SNES view"))?
+                    .candidates(r.offset.unwrap_or(0), r.limit.unwrap_or(50))
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = false
+        ),
+        description = "Atomically apply keyed review edits to a saved SNES analysis. Supply expected_revision to detect stale edits."
+    )]
+    async fn snes_refine(&self, Parameters(r): Parameters<SnesRefineRequest>) -> CallToolResult {
+        self.run(
+            Lane::Heavy,
+            None,
+            Some(r.binary_id.clone()),
+            move |state, _| {
+                zword::snes::review::refine(
+                    &state.store,
+                    &r.binary_id,
+                    r.edits,
+                    r.expected_revision,
+                    zword::annotations::Source::Agent,
                 )
             },
         )
@@ -19597,6 +19659,21 @@ mod tests {
         let page = structured(service.list_functions(Parameters(request)).await);
         assert_eq!(page["total"], 2, "{page}");
         assert_eq!(page["next_offset"], 1);
+        let args = json!({"binary_id":saved["binary_id"],"expected_revision":0,"edits":[{"key":"note","kind":"comment","address":"8004","text":"done"}]});
+        let edited = structured(
+            service
+                .snes_refine(Parameters(serde_json::from_value(args)?))
+                .await,
+        );
+        assert_eq!(edited["revision"], 1);
+        let request = serde_json::from_value(json!({"binary_id":saved["binary_id"],"limit":1}))?;
+        let pending = structured(service.snes_candidates(Parameters(request)).await);
+        assert_eq!(pending["revision"], 1);
+        let args = json!({"binary_id":saved["binary_id"],"expected_revision":1,"edits":[{"key":"bad","kind":"data","address":"8002","length":1}]});
+        let bad = service
+            .snes_refine(Parameters(serde_json::from_value(args)?))
+            .await;
+        assert_eq!(bad.is_error, Some(true));
         Ok(())
     }
 
@@ -24819,6 +24896,7 @@ mod tests {
                 "patch_write",
                 "remove_types",
                 "run_dex_sweep_slice",
+                "snes_refine",
             ]
         );
         assert_eq!(
@@ -24897,6 +24975,7 @@ mod tests {
                 "scan_ps_vag",
                 "search_source",
                 "session_info",
+                "snes_candidates",
                 "sweep_job_status",
                 "sweep_progress",
                 "wasm_sweep_progress",

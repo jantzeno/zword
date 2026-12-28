@@ -1,4 +1,4 @@
-# SNES cartridges
+# SNES disassembly
 
 Zword reads SlowROM and FastROM LoROM (32 KiB banks) and HiROM (64 KiB banks), up to
 4 MiB. It recognizes the cartridge from its internal header, without relying
@@ -82,6 +82,111 @@ are partial because undiscovered code can add routines and references.
 Names use headerless ROM offsets. References retain the encoded CPU address
 even when a query uses a mirror.
 
+## Review uncertain code
+
+Use `snes-candidates` or MCP `snes_candidates` with a binary ID. Each page
+contains unresolved transfers and discovery issues for the selected
+processor. A null target means the destination is unknown. A pointer is
+the address of a slot or table. Follow `next_offset` until it is null.
+
+```sh
+zword snes-candidates "$view" --offset 0 --limit 20
+zword snes-refine "$view" --expected-revision 0 --edits '[
+  {"key":"routine","kind":"entry","address":"008100","mode":"m16x8"},
+  {"key":"name","kind":"label","address":"008100","name":"DrawFrame"},
+  {"key":"note","kind":"comment","address":"008100","text":"Updates the display"}
+]'
+zword function-at "$view" 0x008100
+zword snes-export "$view" --revision 1 --output reviewed
+```
+
+Choose addresses and mode from your own evidence. Give each decision a
+short key using letters, digits, underscores or hyphens. Addresses are
+hex strings with an optional `0x` prefix. Supply sizes and counts as
+JSON integers. Each edit has `key`, `kind` and the fields below.
+
+| Kind | Fields | Effect |
+| --- | --- | --- |
+| `entry` | `address`, `mode` | Start a routine with the selected processor. Use a CPU mode for 65C816 or SA-1, an optional GSU state for Super FX and no mode for SPC700. |
+| `target` | `address`, `target` | Supply a destination for a reachable indirect transfer at `address`. |
+| `data` | `address`, `length` | Keep the range as literal bytes. |
+| `table` | `address`, `site`, `count`, `width` | Reserve 1–256 little-endian pointers as data and follow them from an indirect transfer at `site`. Width 2 keeps the site bank and width 3 includes a bank. |
+| `map` | `address`, `target`, `length` | Identify a contiguous ROM range copied to WRAM in bank `7E` or `7F` for discovery. |
+| `label` | `address`, `name` | Add a source alias alongside the stable label. Use an ASCII letter followed by 1–63 letters, digits or underscores. |
+| `comment` | `address`, `text` | Attach a single line of up to 512 bytes. |
+| `remove` | none | Delete the decision identified by the key. |
+
+MCP `snes_refine` takes `binary_id`, an `edits` array and optional
+`expected_revision`. Reusing a key on the same processor replaces its
+decision. A batch of up to 256 edits is validated together. A stale
+revision, overlapping reservations, a header edit or a conflict with
+recorded instruction boundaries rejects the batch.
+
+List decisions with `zword annotations "$view" --kind snes_review`.
+Decisions use zword's annotation history on the saved CPU view. Its
+secondary processor shares this revision. A different trace selects a
+different history. Browsing and export use the latest revision by default.
+Pin an earlier revision with `--revision` when regenerating. Revision zero
+omits review decisions. Keep lasting edits in zword and export into a
+fresh directory each time.
+
+## Inspect hardware references and pseudocode
+
+```sh
+zword xrefs "$view" INIDISP
+zword xrefs "$view" 0x00420b
+zword decompile "$view" 0x008000 --text
+zword decompile "$view" L000000 --evidence
+```
+
+Hardware references distinguish reads, writes and read-modify-write
+instructions when the bank and effective address are known. DMA setup
+can identify a source address and the first destination register.
+These references alone do not classify the source bytes. Check
+`analysis.json` for register accesses and DMA sources.
+
+Use `decompile` on a discovered 65C816 routine by name or address. The
+result is partial pseudocode with original byte spans and explicit gaps.
+It does not model all flags, memory effects or indirect control flow.
+The limit is 4,096 instructions per routine. Use the returned entry
+address and decompilation artifact ID with `read-decompilation` or MCP
+`read_decompilation` to page through that exact result. Super FX and SPC700
+remain disassembly-only.
+
+## Inspect a sound snapshot
+
+```sh
+zword inspect snapshot.spc
+zword snes-analyze snapshot.spc
+zword snes-export snapshot.spc --output sound
+make -C sound
+cmp snapshot.spc sound/snapshot.spc
+```
+
+A standalone SPC v0.30 snapshot supplies a 16-bit program counter, CPU
+registers and 64 KiB of ARAM starting at file offset `0x100`. Navigation
+uses ARAM addresses. Discovery follows direct control flow from the
+saved PC and reviewed entries. Use `xrefs` on registers such as `DSPDATA`
+for direct and absolute MOV accesses with a known address. An unresolved indirect transfer is a
+candidate. SPC700 instruction windows use fixed widths. Rebuild with
+`wla-spc700` and `wlalink`. The project preserves the file prefix, DSP
+state and trailing metadata. This workflow requires a snapshot supplied
+separately from the cartridge.
+
+## Follow SA-1 execution
+
+For map byte `$23` and type `$34` or `$35`, select `sa1_binary_id` from
+`snes-analyze` for secondary CPU navigation. The host retains
+`binary_id`. Both use 65C816 modes. Discovery follows known reset and
+interrupt vectors when the host releases reset. Use `xrefs` on `CCNT`,
+`SCNT` or the vector registers to inspect communication.
+
+The static image uses the reset map with canonical banks `C0–FF`.
+Discovery follows known Super MMC projections. Ambiguous mappings, code
+copied to internal RAM or BW-RAM, and concurrent changes in mapping can
+leave gaps. Shared physical code can have conflicting processor ownership.
+The project assembles both processors' instructions with `wla-65816`.
+
 ## Follow Super FX launches
 
 For Super FX LoROM cartridges up to 2 MiB (types `$13–15` and `$1A`),
@@ -161,7 +266,7 @@ the size of its table. Unresolved regions stay editable as `.db` lines.
 The export summary distinguishes observed, inferred, pointer, header,
 conflicting and unclassified bytes. `analysis.json` includes the first
 4,096 issues by headerless offset. A partial analysis can still reproduce
-the input exactly. SNES pseudocode and sweeps are unsupported.
+the input exactly. SNES sweeps are unsupported.
 
 ## Add instruction observations
 
@@ -192,6 +297,10 @@ shows how to normalize existing captures and check boundaries.
 
 ## References
 
+- [DMA registers](https://snes.nesdev.org/wiki/DMA)
+- [SA-1 communication and bank registers](https://wiki.superfamicom.org/sa-1-registers)
+- [SPC700 registers](https://wiki.superfamicom.org/spc700-reference)
+- [SPC700 opcodes](https://sneslab.net/wiki/SPC700_Opcode_Matrix)
 - [W65C816S instruction set and operation tables](https://www.westerndesigncenter.com/wdc/documentation/w65c816s.pdf)
 - [SNES cartridge header and checksum](https://snes.nesdev.org/wiki/ROM_header)
 - [SNES memory map](https://snes.nesdev.org/wiki/LoROM)

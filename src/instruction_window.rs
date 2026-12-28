@@ -438,6 +438,9 @@ fn snes_window(
     use crate::snes::gsu;
     use WindowReason::*;
     use WindowStatus::*;
+    let mut bank_zero = Some(address) == image.info.entry;
+    let spc = image.info.architecture == "spc700";
+    ensure!(!spc || mode.is_none(), "SPC700 has fixed operand widths");
     let graphics = image.info.architecture == "superfx";
     let mut fx = gsu::Mode::parse(mode.filter(|_| graphics))?;
     let mut state = match mode.filter(|_| !graphics) {
@@ -482,7 +485,25 @@ fn snes_window(
             return Ok(window.stop(status, EndOfCodeRange, "End of ROM mapping."));
         }
         let pc = address as u32 + pos as u32;
-        let decoded = if graphics {
+        let mut register = None;
+        let decoded = if spc {
+            crate::snes::spc::decode(rest, pc as u16).map(|op| {
+                (
+                    op.len,
+                    op.text,
+                    op.target.map(|target| {
+                        (
+                            u64::from(target),
+                            if op.call {
+                                TargetKind::Call
+                            } else {
+                                TargetKind::Branch
+                            },
+                        )
+                    }),
+                )
+            })
+        } else if graphics {
             gsu::decode(rest, fx).map(|op| {
                 if !full {
                     fx = fx.after(op);
@@ -507,6 +528,17 @@ fn snes_window(
                         },
                     )
                 });
+                let target_value = target_value.or_else(|| {
+                    if op.addr == cpu::Addr::Far || bank_zero && op.addr == cpu::Addr::Abs {
+                        register = crate::snes::hardware::name(op.value);
+                    }
+                    register
+                        .as_ref()
+                        .map(|_| (u64::from(op.value), TargetKind::Address))
+                });
+                if op.is_call() || op.ends_block() || matches!(op.name, "plb" | "mvn" | "mvp") {
+                    bank_zero = false;
+                }
                 let relative = target_value
                     .filter(|_| matches!(op.addr, cpu::Addr::Rel | cpu::Addr::Rel16))
                     .map(|(v, _)| format!("${v:06X}"));
@@ -541,7 +573,7 @@ fn snes_window(
         };
         if full {
             window.next_address = Some(format!("0x{pc:x}"));
-            window.next_snes_mode = Some(if graphics { fx.mode() } else { state.mode() });
+            window.next_snes_mode = (!spc).then(|| if graphics { fx.mode() } else { state.mode() });
             return Ok(window);
         }
         window.instructions.push(Instruction {
@@ -552,10 +584,10 @@ fn snes_window(
             target_kind: target_value.map(|(_, kind)| kind),
             target_value,
             target_wraps: false,
-            target_name: None,
+            target_name_inferred_from: register.as_ref().map(|_| "snes_hardware".into()),
+            target_name: register,
             target_name_source: None,
             target_name_truncated: false,
-            target_name_inferred_from: None,
             resolved: None,
             resolved_wraps: false,
             resolved_from: None,

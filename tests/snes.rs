@@ -145,7 +145,12 @@ fn snes_all_opcodes_round_trip() {
     let mut trace = String::from("offset\topcode\tstatus_mx\temulation\n");
     for i in 0..512 {
         let pos = i * 8;
-        code[pos..pos + 4].copy_from_slice(&[i as u8, 0x45, 0x23, 0x81]);
+        code[pos..pos + 4].copy_from_slice(&[
+            i as u8,
+            if i < 256 { 0x45 } else { 0xf9 },
+            0x23,
+            0x81,
+        ]);
         trace.push_str(&format!(
             "{pos:06X}\t{:02X}\t{:02X}\t0\n",
             i as u8,
@@ -329,4 +334,332 @@ fn superfx_launch_navigation_delay_slot_and_rebuild() {
         );
         assert_eq!(fs::read(project.join("game.smc")).unwrap(), rom);
     }
+}
+
+#[test]
+fn snes_review_is_atomic_shared_and_replayable() {
+    let tmp = Scratch::new("snes-review");
+    let root = &tmp.0;
+    let mut bytes = snes(&[
+        0x7c, 0x04, 0x80, 0xea, 0x08, 0x80, 0, 0, 0x60, 0xea, 0x60, 0, 1, 0,
+    ]);
+    bytes[0x7fd6] = 0x13;
+    fs::write(root.join("rom"), &bytes).unwrap();
+    let view = cli(root, &["snes-analyze", "rom"]);
+    let id = view["binary_id"].as_str().unwrap();
+    let fx = view["superfx_binary_id"].as_str().unwrap();
+    let raw = view["parent_binary_id"].as_str().unwrap();
+    let pending = cli(root, &["snes-candidates", id, "--limit", "1"]);
+    assert!(pending["candidates"][0]["target"].is_null());
+    assert_eq!(pending["candidates"][0]["pointer"], "0x8004");
+    let edit = r#"[{"kind":"table","key":"table","address":"8004","site":"8000","count":1,"width":2},
+        {"kind":"label","key":"name","address":"8008","name":"Draw"},
+        {"kind":"comment","key":"note","address":"8008","text":"display"},
+        {"kind":"entry","key":"entry","address":"8009","mode":"m8x8"},
+        {"kind":"data","key":"pad","address":"800b","length":1}]"#;
+    assert_eq!(
+        cli(
+            root,
+            &[
+                "snes-refine",
+                id,
+                "--edits",
+                edit,
+                "--expected-revision",
+                "0"
+            ]
+        )["revision"],
+        1
+    );
+    assert_eq!(cli(root, &["snes-candidates", id])["total"], 0);
+    assert_eq!(
+        cli(root, &["function-at", id, "0x8008"])["function"]["name"],
+        "Draw"
+    );
+    assert_eq!(cli(root, &["functions", raw])["total"], 1);
+    let fxedit = r#"[{"kind":"entry","key":"entry","address":"800c","mode":"gsu-0000"}]"#;
+    assert_eq!(
+        cli(root, &["snes-refine", fx, "--edits", fxedit])["revision"],
+        2
+    );
+    assert_eq!(cli(root, &["functions", fx])["total"], 1);
+    for (rev, edits) in [
+        (1, edit),
+        (
+            2,
+            r#"[{"kind":"data","key":"err","address":"fff0","length":2}]"#,
+        ),
+        (
+            2,
+            r#"[{"kind":"data","key":"err","address":"800c","length":2}]"#,
+        ),
+    ] {
+        assert!(
+            !Command::new(env!("CARGO_BIN_EXE_zword"))
+                .current_dir(root)
+                .args([
+                    "snes-refine",
+                    id,
+                    "--edits",
+                    edits,
+                    "--expected-revision",
+                    &rev.to_string()
+                ])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    assert_eq!(
+        cli(
+            root,
+            &[
+                "snes-refine",
+                id,
+                "--edits",
+                r#"[{"key":"name","kind":"remove"}]"#
+            ]
+        )["revision"],
+        3
+    );
+    assert_eq!(
+        cli(
+            root,
+            &["snes-export", id, "--revision", "2", "--output", "p"]
+        )["revision"],
+        2
+    );
+    let asm = fs::read_to_string(root.join("p/src/bank0.asm")).unwrap();
+    assert!(asm.contains("; display\nDraw:\nL000008:"));
+    if Command::new("wla-superfx").output().is_ok() {
+        assert!(
+            Command::new("make")
+                .current_dir(root.join("p"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(fs::read(root.join("p/game.smc")).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn snes_io_requires_proven_banks_and_tracks_dma() {
+    let tmp = Scratch::new("snes-io");
+    let root = &tmp.0;
+    let mut program = vec![];
+    for (i, v) in [0, 0x18, 0x20, 0x80, 0].into_iter().enumerate() {
+        program.extend([0xa9, v, 0x8d, i as u8, 0x43]);
+    }
+    program.extend([0xa9, 1, 0x8d, 0x0b, 0x42, 0x60]);
+    fs::write(root.join("rom"), snes(&program)).unwrap();
+    let view = cli(root, &["snes-analyze", "rom"]);
+    let id = view["binary_id"].as_str().unwrap();
+    let window = cli(root, &["instructions-at", id, "0x8000", "--count", "2"]);
+    assert_eq!(window["instructions"][1]["target_name"], "DMAP0");
+    for reg in ["0x802118", "VMDATAL"] {
+        assert_eq!(
+            cli(root, &["xrefs", id, reg])["references"][0]["access"],
+            "dma_write"
+        );
+    }
+    assert_eq!(
+        cli(root, &["xrefs", id, "0x8020"])["references"][0]["evidence"],
+        "dma_source"
+    );
+}
+
+#[test]
+fn snes_pseudocode_has_gaps_and_pinned_evidence() {
+    let tmp = Scratch::new("snes-pseudo");
+    let root = &tmp.0;
+    fs::write(
+        root.join("rom"),
+        snes(&[0xa9, 0x2a, 0x8d, 0, 0x21, 0x48, 0x6c, 0, 0]),
+    )
+    .unwrap();
+    let view = cli(root, &["snes-analyze", "rom"]);
+    let id = view["binary_id"].as_str().unwrap();
+    let answer = cli(root, &["decompile", id, "0x8000", "--detail", "full"]);
+    let text = answer["pseudocode"].as_str().unwrap_or("");
+    assert!(
+        text.contains("A8 = 0x2A") && text.contains("INIDISP") && text.contains("gap"),
+        "{answer}"
+    );
+    let pin = answer["decompilation"]["artifact_id"].as_str().unwrap();
+    let saved = cli(root, &["read-decompilation", id, "0x8000", pin]);
+    assert_eq!(saved["lines"][0]["source"]["bytes"], "a92a");
+}
+
+#[test]
+fn snes_spc_snapshot_preserves_metadata_and_aram() {
+    let tmp = Scratch::new("spc-view");
+    let root = &tmp.0;
+    let mut raw = vec![0u8; 0x10210];
+    raw[..35].copy_from_slice(b"SNES-SPC700 Sound File Data v0.30\x1a\x1a");
+    raw[37..39].copy_from_slice(&0x200u16.to_le_bytes());
+    raw[0x300..0x30a].copy_from_slice(&[0x3f, 6, 2, 0xe8, 0x11, 0x6f, 0x20, 0xc4, 0xf3, 0x6f]);
+    raw[0x10208] = 0x42;
+    // Exercise each opcode in a separate reviewed entry, with STOP padding.
+    raw[0x1100..0x1900].fill(0xff);
+    let mut edits = Vec::new();
+    for code in 0..256usize {
+        let p = 0x1100 + 8 * code;
+        raw[p..p + 3].copy_from_slice(&[code as u8, 0x45, 0xe3]);
+        edits.push(serde_json::json!({"kind":"entry","key":format!("op{code}"),"address":format!("{:x}",p-256)}));
+    }
+    fs::write(root.join("dump.spc"), &raw).unwrap();
+    let saved = cli(root, &["snes-analyze", "dump.spc"]);
+    let id = saved["binary_id"].as_str().unwrap();
+    assert_eq!(saved["architecture"], "spc700");
+    assert_eq!(cli(root, &["functions", id])["total"], 2);
+    assert_eq!(
+        cli(root, &["xrefs", id, "DSPDATA"])["references"][0]["site"],
+        "0x207"
+    );
+    let row = cli(root, &["instructions-at", id, "0x200", "--count", "1"]);
+    assert_eq!(row["instructions"][0]["target"], "0x206");
+    assert_eq!(row["instructions"][0]["file_offset"], 0x300);
+    assert_eq!(cli(root, &["callers", id, "0x206"])["total"], 1);
+    cli(
+        root,
+        &[
+            "snes-refine",
+            id,
+            "--edits",
+            &serde_json::to_string(&edits).unwrap(),
+        ],
+    );
+    assert!(
+        cli(root, &["snes-export", id, "--output", "p"])["instructions"]
+            .as_u64()
+            .unwrap()
+            >= 256
+    );
+    if Command::new("wla-spc700").output().is_ok() {
+        let result = Command::new("make")
+            .current_dir(root.join("p"))
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(fs::read(root.join("p/snapshot.spc")).unwrap(), raw);
+    }
+}
+
+#[test]
+fn snes_sa1_reset_dispatch_uses_a_distinct_processor_view() {
+    let tmp = Scratch::new("snes-sa1");
+    let root = &tmp.0;
+    let mut raw = snes(&[
+        0xa9, 0x20, 0x8d, 3, 0x22, 0xa9, 0x80, 0x8d, 4, 0x22, 0x9c, 0, 0x22, 0x60,
+    ]);
+    raw[0x7fd5..0x7fd7].copy_from_slice(&[0x23, 0x35]);
+    raw[0x20..0x26].copy_from_slice(&[0xa9, 2, 0x8d, 9, 0x22, 0x60]);
+    fs::write(root.join("rom"), &raw).unwrap();
+    let view = cli(root, &["snes-analyze", "rom"]);
+    let id = view["binary_id"].as_str().unwrap();
+    let sa = view["sa1_binary_id"].as_str().unwrap();
+    assert_eq!(view["sa1_instructions"], 3);
+    assert_eq!(
+        cli(root, &["function-at", sa, "0xc00020"])["function"]["architecture"],
+        "sa1"
+    );
+    assert_eq!(
+        cli(root, &["function-at", id, "0x8020"])["match"],
+        "unresolved"
+    );
+    assert_eq!(
+        cli(
+            root,
+            &[
+                "instructions-at",
+                sa,
+                "0x8020",
+                "--snes-mode",
+                "emulation",
+                "--count",
+                "1"
+            ]
+        )["architecture"],
+        "sa1"
+    );
+    assert_eq!(
+        cli(root, &["callers", sa, "0x8020"])["callers"][0]["architecture"],
+        "65c816"
+    );
+    assert_eq!(
+        cli(root, &["xrefs", sa, "SCNT"])["references"][0]["access"],
+        "write"
+    );
+    assert_eq!(
+        cli(root, &["instructions-at", sa, "0x408000"])["status"],
+        "unsupported"
+    );
+}
+
+#[test]
+fn snes_wram_copy_is_bounded_and_review_targets_are_processor_specific() {
+    let tmp = Scratch::new("snes-copy");
+    let root = &tmp.0;
+    let mut raw = snes(&[
+        0x5c, 0, 0x10, 0x7e, 0, 0, 0, 0, 0xea, 0xea, 0xea, 0, 0x98, 1, 0, 0, 0,
+    ]);
+    raw[0x7fd6] = 0x13;
+    fs::write(root.join("rom"), raw).unwrap();
+    let view = cli(root, &["snes-analyze", "rom"]);
+    let cpu = view["binary_id"].as_str().unwrap();
+    let fx = view["superfx_binary_id"].as_str().unwrap();
+    assert_eq!(
+        cli(root, &["snes-candidates", cpu])["candidates"][0]["reason"],
+        "unmapped_target"
+    );
+    cli(
+        root,
+        &[
+            "snes-refine",
+            cpu,
+            "--edits",
+            r#"[{"kind":"map","key":"copy","address":"8008","target":"7e1000","length":2}]"#,
+        ],
+    );
+    assert_eq!(
+        cli(root, &["function-at", cpu, "0x7e1001"])["match"],
+        "body"
+    );
+    assert_eq!(
+        cli(root, &["function-at", cpu, "0x7e1002"])["match"],
+        "unresolved"
+    );
+    cli(
+        root,
+        &[
+            "snes-refine",
+            fx,
+            "--edits",
+            r#"[{"kind":"entry","key":"start","address":"800c"}]"#,
+        ],
+    );
+    let edit = r#"[{"kind":"target","key":"jump","address":"800c","target":"8010"}]"#;
+    assert!(
+        !Command::new(env!("CARGO_BIN_EXE_zword"))
+            .current_dir(root)
+            .args(["snes-refine", cpu, "--edits", edit])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(
+        cli(root, &["snes-refine", fx, "--edits", edit])["revision"],
+        3
+    );
+    assert_eq!(
+        cli(root, &["xrefs", fx, "0x8010"])["references"][0]["evidence"],
+        "gsu_review"
+    );
 }

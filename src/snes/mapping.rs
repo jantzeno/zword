@@ -38,11 +38,20 @@ impl Cartridge {
         }
     }
     pub(super) fn header(&self) -> std::ops::Range<usize> {
+        if self.spc.is_some() {
+            return 65536..65536;
+        }
         let n = self.bank_size();
         n - 64..n
     }
 
     pub(super) fn canonical(&self, offset: usize) -> u32 {
+        if self.mapper == "sa1" {
+            return 0xc00000 | offset as u32;
+        }
+        if self.spc.is_some() {
+            return offset as u32;
+        }
         if self.mapper == "hirom" {
             0xc00000 | offset as u32
         } else {
@@ -66,10 +75,61 @@ impl Cartridge {
         (base + bank) * self.bank_size()
     }
 
+    // Resolve SA-1 bank projections into the reset map for byte ownership.
+    // An unknown selector has no file-backed mapping.
+    pub(super) fn project(&self, pc: u32, mmc: Option<[Option<u8>; 4]>) -> u32 {
+        let Some(regs) = mmc else { return pc };
+        if self.mapper != "sa1" || pc >= 0x1000000 || self.offset(pc).is_none() {
+            return pc;
+        }
+        let full = pc >= 0xc00000;
+        let group = if full {
+            pc >> 20 & 3
+        } else {
+            ((pc >> 21) & 1) | ((pc >> 22) & 2)
+        };
+        let Some(selector) = regs[group as usize] else {
+            return 0x1000000;
+        };
+        if !full && selector & 128 == 0 {
+            return pc;
+        }
+        let within = if full {
+            pc & 0xfffff
+        } else {
+            ((pc >> 1) & 0xf8000) | (pc & 0x7fff)
+        };
+        let offset = (u32::from(selector & 7) << 20) | within;
+        if offset > 0x3fffff {
+            0x1000000
+        } else {
+            0xc00000 | offset
+        }
+    }
+
     pub(super) fn offset(&self, pc: u32) -> Option<usize> {
+        if self.spc.is_some() {
+            return (pc < 65536).then_some(pc as usize);
+        }
         let bank = pc >> 16;
-        if bank > 255 || matches!(bank, 0x7e | 0x7f) {
+        if matches!(bank, 0x7e | 0x7f) {
+            return self.review.copies.iter().find_map(|&(a, p, n)| {
+                let i = pc.checked_sub(a)? as usize;
+                (i < n).then_some(p + i)
+            });
+        }
+        if bank > 255 {
             return None;
+        }
+        if self.mapper == "sa1" {
+            let half = if bank >= 0xc0 {
+                (pc as usize >> 15) & 127
+            } else if bank & 0x40 == 0 && pc & 0x8000 != 0 {
+                ((bank & 0x3f) | ((bank & 0x80) >> 1)) as usize
+            } else {
+                return None;
+            };
+            return Some(self.bank_offset(half) + (pc as usize & 0x7fff));
         }
         let window = bank & 0x7f;
         if self.superfx() && window >= 0x40 {
@@ -94,7 +154,7 @@ impl Cartridge {
     pub(crate) fn image(&self) -> ImageInfo {
         let mut segments = Vec::new();
         for address in (0..0x1000000).step_by(BANK) {
-            let full = self.mapper == "hirom" && address & 0x400000 != 0;
+            let full = self.spc.is_some() || self.mapper == "hirom" && address & 0x400000 != 0;
             if full && address & 0x8000 != 0 {
                 continue;
             }
@@ -115,7 +175,12 @@ impl Cartridge {
         }
         ImageInfo {
             format: super::FORMAT.into(),
-            architecture: "65c816".into(),
+            architecture: if self.spc.is_some() {
+                "spc700"
+            } else {
+                "65c816"
+            }
+            .into(),
             entry: Some(self.reset.into()),
             segments,
             cli_directory: None,
