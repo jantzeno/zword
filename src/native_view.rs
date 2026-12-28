@@ -215,6 +215,18 @@ impl ImageSource {
         let mut resolve = |id: &str| resolve_dependency(id, None);
         let mut file = File::open(path)?;
         if let Some(prefix) = read_prefix(&mut file)? {
+            if prefix == crate::snes::view::MAGIC {
+                let view = crate::snes::view::read(path)?.context("missing SNES view")?;
+                let parent = resolve_dependency(&view.rom, Some(crate::snes::view::ROM_LIMIT))?;
+                if let Some(id) = view.trace {
+                    resolve_dependency(&id, Some(crate::snes::view::TRACE_LIMIT))?;
+                }
+                ensure!(
+                    crate::artifact::kind(&parent)? == crate::artifact::ArtifactKind::Snes,
+                    "invalid SNES parent"
+                );
+                return Ok(Self::Native(parent));
+            }
             if fileset_view::has_magic(&prefix) {
                 let view = fileset_view::read_body(&mut file)?;
                 let parent = resolve(&view.parent_binary_id)?;

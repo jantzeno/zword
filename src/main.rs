@@ -1569,6 +1569,14 @@ enum Command {
         #[arg(long, default_value_t = store::default_max_input_bytes())]
         max_input_bytes: u64,
     },
+    /// Save an immutable SNES discovery view. Trace is a local states TSV.
+    SnesAnalyze {
+        input: String,
+        #[arg(long)]
+        trace: Option<PathBuf>,
+        #[arg(long, default_value = ".zword")]
+        store: PathBuf,
+    },
     /// Generate a new, standalone WLA-DX project from a SNES cartridge file or binary ID.
     SnesExport {
         input: String,
@@ -4564,6 +4572,22 @@ fn run(command: Command) -> Result<()> {
             let page = source.mapped_bytes(&binary_id, address, length, allow_short)?;
             println!("{}", serde_json::to_string(&page)?);
         }
+        Command::SnesAnalyze {
+            input,
+            trace,
+            store,
+        } => {
+            let target = onecall::resolve_cli_target(&store, &input, 4 * 1024 * 1024 + 512)?;
+            let states = trace
+                .map(|p| store::snapshot_input(&p, &store, 32 * 1024 * 1024))
+                .transpose()?;
+            let result = zword::snes::nav::analyze(
+                &store,
+                &target.binary_id,
+                states.as_ref().map(|s| s.binary_id.as_str()),
+            )?;
+            println!("{result}");
+        }
         Command::SnesExport {
             input,
             output,
@@ -4658,6 +4682,20 @@ fn run(command: Command) -> Result<()> {
                 onecall::resolve_cli_target(&store, &binary_id, store::default_max_input_bytes())?;
             let (target, selection) = universal_slice(&store, target, None)?;
             let binary_id = target.binary_id;
+            let query = lookup::FunctionQuery {
+                name,
+                name_contains,
+                ignore_case,
+                address,
+                containing,
+                status,
+            };
+            if sweep_id.is_none()
+                && let Some(snes) = zword::snes::nav::Index::open(&store, &binary_id)?
+            {
+                println!("{}", snes.query(&query, offset, limit)?);
+                return Ok(());
+            }
             let sweep_id = match sweep_id {
                 Some(sweep_id) => sweep_id,
                 None => match catalog::best_native_sweep(&store, &binary_id)? {
@@ -4680,14 +4718,7 @@ fn run(command: Command) -> Result<()> {
                 &store,
                 &binary_id,
                 &sweep_id,
-                &lookup::FunctionQuery {
-                    name,
-                    name_contains,
-                    ignore_case,
-                    address,
-                    containing,
-                    status,
-                },
+                &query,
                 offset,
                 limit,
                 probe_limit,

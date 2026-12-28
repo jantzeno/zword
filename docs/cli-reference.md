@@ -97,6 +97,7 @@ zword xref-to <binary-id> <index-id> 0xTARGET [--store DIR] [--offset N] [--limi
 zword xref-from <binary-id> 0xADDRESS <graph-artifact-id> [--store DIR] [--offset N] [--limit N]
 zword read-native-bytes <binary-id> 0xADDRESS [--store DIR] [--length N] [--allow-short]
 zword instructions-at <binary-id> 0xADDRESS [--store DIR] [--count N] [--snes-mode MODE]
+zword snes-analyze <file-or-binary-id> [--trace states.tsv] [--store DIR]
 zword snes-export <file-or-binary-id> --output DIR [--store DIR] [--trace states.tsv]
 zword catalog [--binary-id ID] [--store DIR] [--offset N] [--limit N]
 zword strings-build <binary-id> [--store DIR]

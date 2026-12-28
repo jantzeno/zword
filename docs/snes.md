@@ -49,6 +49,39 @@ value means an unknown flag. If the next immediate needs an unknown
 width, the window reports `unknown_snes_width` and the original opcode.
 Resume there with an explicit mode supported by other evidence.
 
+## Browse routines and references
+
+Pass a ROM path or imported ID to use static discovery. Save an analysis
+when you want to select captured instruction states explicitly.
+
+```sh
+zword snes-analyze game.sfc --trace states.tsv
+# Set view to the returned binary_id.
+zword functions "$view" --limit 16
+zword find-function "$view" L000000
+zword function-at "$view" 0x008001
+zword xrefs "$view" 0x008100
+zword callers "$view" L000100
+zword callees "$view" 0x008000
+zword function-coverage "$view"
+```
+
+In MCP, import the ROM and TSV separately with `import_artifact`. Call
+`snes_analyze` with the ROM's `binary_id` and the optional TSV's `trace_id`.
+Use its returned `binary_id` with `list_functions`, `find_function`,
+`function_at`, `xrefs`, `callers`, `callees` and `function_coverage`.
+
+The saved view records a versioned recipe and verified input identities.
+Discovery is reconstructed from those snapshots. The original ROM keeps its
+static behavior. Instruction windows still take an explicit mode. Export
+accepts a view ID directly and rejects replacing its saved trace.
+
+A routine owns instructions reachable from its entry, including disjoint
+blocks. Shared tails and intervening data can have no unique owner. Results
+are partial because undiscovered code can add routines and references.
+Names use headerless ROM offsets. References retain the encoded CPU address
+even when a query uses a mirror.
+
 ## Export a WLA-DX project
 
 ```sh

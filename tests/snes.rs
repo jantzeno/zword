@@ -188,3 +188,63 @@ fn snes_all_opcodes_round_trip() {
         }
     }
 }
+
+#[test]
+fn saved_discovery_is_explicit_and_keeps_gaps_out_of_functions() {
+    let tmp = Scratch::new("snes-navigation");
+    let root = &tmp.0;
+    // Branch across four data bytes into the second block of the reset routine.
+    let bytes = snes(&[
+        0x20, 10, 0x80, 0x80, 4, 0xea, 0xea, 0xea, 0xea, 0x60, 0x60, 0x20, 14, 0x80, 0x60,
+    ]);
+    fs::write(root.join("rom"), bytes).unwrap();
+    let imported = cli(root, &["import", "rom"]);
+    let id = imported["binary_id"].as_str().unwrap();
+    let list = cli(root, &["functions", id, "--limit", "1"]);
+    assert_eq!(list["total"], 2, "{list}");
+    assert_eq!(list["next_offset"], 1);
+    assert_eq!(
+        cli(root, &["function-at", id, "0x808009"])["function"]["name"],
+        "L000000"
+    );
+    assert_eq!(
+        cli(root, &["function-at", id, "0x8006"])["match"],
+        "unresolved"
+    );
+    assert_eq!(cli(root, &["find-function", id, "L00000A"])["total"], 1);
+    assert_eq!(
+        cli(root, &["callers", id, "0x80800a"])["callers"][0]["name"],
+        "L000000"
+    );
+    assert_eq!(
+        cli(root, &["callees", id, "L000000"])["callees"][0]["name"],
+        "L00000A"
+    );
+    assert_eq!(
+        cli(root, &["xrefs", id, "0x800a"])["references"][0]["site"],
+        "0x8000"
+    );
+    fs::write(
+        root.join("trace"),
+        "offset\topcode\tstatus_mx\temulation\nB\t20\t30\t1\n",
+    )
+    .unwrap();
+    let view = cli(root, &["snes-analyze", "rom", "--trace", "trace"]);
+    let saved = view["binary_id"].as_str().unwrap();
+    assert_ne!(saved, id);
+    assert_eq!(view["coverage"]["functions"], 3);
+    fs::write(root.join("trace"), "changed").unwrap();
+    assert_eq!(cli(root, &["functions", saved])["total"], 3);
+    assert_eq!(
+        cli(root, &["function-coverage", id])["coverage"]["observed_starts"],
+        0
+    );
+    assert_eq!(
+        cli(root, &["instructions-at", saved, "0x8000", "--count", "1"])["instructions"][0]["bytes"],
+        "200a80"
+    );
+    assert_eq!(
+        cli(root, &["snes-export", saved, "--output", "saved"])["observed_starts"],
+        1
+    );
+}

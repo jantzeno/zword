@@ -2994,6 +2994,14 @@ struct Zword {
 }
 
 #[derive(Deserialize, JsonSchema)]
+struct SnesAnalyzeRequest {
+    /// Imported cartridge snapshot.
+    binary_id: String,
+    /// Imported instruction-state TSV snapshot.
+    trace_id: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct ImportRequest {
     /// Relative to the import root, or an absolute path to a file inside that root.
     path: String,
@@ -6227,6 +6235,33 @@ impl Zword {
             }
             Ok(reply)
         })
+        .await
+    }
+
+    #[tool(
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        ),
+        description = "Save SNES routine and reference discovery for an imported cartridge, optionally using an imported trace. Pass the returned binary_id to navigation tools."
+    )]
+    async fn snes_analyze(
+        &self,
+        Parameters(request): Parameters<SnesAnalyzeRequest>,
+    ) -> CallToolResult {
+        self.run(
+            Lane::Heavy,
+            None,
+            Some(request.binary_id.clone()),
+            move |state, _| {
+                zword::snes::nav::analyze(
+                    &state.store,
+                    &request.binary_id,
+                    request.trace_id.as_deref(),
+                )
+            },
+        )
         .await
     }
 
@@ -19535,6 +19570,33 @@ mod tests {
         }
         let reply = service.dyld_cache(Parameters(request("info")?)).await;
         assert_eq!(reply.is_error, Some(false), "{reply:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn snes_saved_view_lists_reachable_routines() -> Result<()> {
+        let scratch = native_fixtures::Scratch::new("snes-view");
+        let root = scratch.0.join("store");
+        let rom = scratch.0.join("cartridge");
+        let trace = scratch.0.join("states");
+        fs::write(&rom, native_fixtures::snes(&[0x60, 0x20, 4, 0x80, 0x60]))?;
+        fs::write(
+            &trace,
+            "offset\topcode\tstatus_mx\temulation\n1\t20\t00\t0\n",
+        )?;
+        let binary_id = store::snapshot_input(&rom, &root, 0x8000)?.binary_id;
+        let trace_id = store::snapshot_input(&trace, &root, 1024)?.binary_id;
+        let service = test_service_with_store(root);
+        let request = SnesAnalyzeRequest {
+            binary_id,
+            trace_id: Some(trace_id),
+        };
+        let saved = structured(service.snes_analyze(Parameters(request)).await);
+        assert_eq!(saved["coverage"]["observed_starts"], 1);
+        let request = serde_json::from_value(json!({"binary_id":saved["binary_id"],"limit":1}))?;
+        let page = structured(service.list_functions(Parameters(request)).await);
+        assert_eq!(page["total"], 2, "{page}");
+        assert_eq!(page["next_offset"], 1);
         Ok(())
     }
 

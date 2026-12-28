@@ -2148,6 +2148,9 @@ pub fn reference_index_completeness(refs: &QuickRefs) -> Value {
 /// Measure how much of the image's file-backed executable address space is
 /// covered by indexed extents. This measures neither decode nor call coverage.
 pub fn function_coverage(session: &Session<'_>) -> Result<Value> {
+    if let Some(snes) = crate::snes::nav::Index::open(session.root, session.binary_id)? {
+        return Ok(snes.coverage());
+    }
     let index = stage!(session.functions(0, 1));
     let status = match (index.header.status, index.header.discovery_status) {
         (_, DiscoveryStatus::Failed) => "failed",
@@ -3263,6 +3266,9 @@ pub fn find_function(
         (1..=MAX_PAGE).contains(&limit),
         "limit must be between 1 and {MAX_PAGE}"
     );
+    if let Some(snes) = crate::snes::nav::Index::open(session.root, session.binary_id)? {
+        return snes.find(query, offset, limit);
+    }
     let index = stage!(session.functions(0, 1));
     let mut matched = index.search(query);
     let mut fallback = None;
@@ -3528,6 +3534,9 @@ pub struct FunctionListing {
 /// analyzed functions: the answer says so in `source`.
 pub fn list_functions(session: &Session<'_>, listing: &FunctionListing) -> Result<Value> {
     validate_listing(listing)?;
+    if let Some(snes) = crate::snes::nav::Index::open(session.root, session.binary_id)? {
+        return snes.list(listing);
+    }
     let index = stage!(session.functions(0, 1));
     list_function_rows(&index, listing)
 }
@@ -3742,6 +3751,9 @@ fn function_at_row(index: &FunctionIndex, function: &Function) -> Value {
 
 /// Find the function that contains an address.
 pub fn function_at(session: &Session<'_>, address: u64) -> Result<Value> {
+    if let Some(snes) = crate::snes::nav::Index::open(session.root, session.binary_id)? {
+        return Ok(snes.at(address));
+    }
     let index = stage!(session.functions(0, 1));
     let complete = functions_complete(&index);
     let mut result = json!({
@@ -4299,6 +4311,9 @@ pub fn xrefs(
         (1..=MAX_PAGE).contains(&limit),
         "limit must be between 1 and {MAX_PAGE}"
     );
+    if let Some(snes) = crate::snes::nav::Index::open(session.root, session.binary_id)? {
+        return snes.refs(subject, "references", offset, limit);
+    }
     let index = stage!(session.functions(0, 2));
     let mut resolved = match resolve(session, &index, subject) {
         Resolution::Found(resolved) => resolved,
@@ -4521,6 +4536,14 @@ pub fn call_graph(
         (1..=MAX_PAGE).contains(&limit),
         "limit must be between 1 and {MAX_PAGE}"
     );
+    if let Some(snes) = crate::snes::nav::Index::open(session.root, session.binary_id)? {
+        return snes.refs(
+            subject,
+            if callees { "callees" } else { "callers" },
+            offset,
+            limit,
+        );
+    }
     let index = stage!(session.functions(0, 2));
     let mut resolved = match resolve(session, &index, subject) {
         Resolution::Found(resolved) => resolved,
@@ -7747,6 +7770,9 @@ pub enum Tool {
 /// binary by a file path, so the answer keeps the `binary_id` to use next;
 /// a caller that passed the ID already has it.
 pub fn shaped(tool: Tool, detail: Detail, answer: Value, by_path: bool) -> Value {
+    if answer["source"] == "snes_discovery" {
+        return answer;
+    }
     match detail {
         Detail::Full => answer,
         Detail::Brief => brief::answer(tool, answer, by_path),

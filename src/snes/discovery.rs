@@ -54,6 +54,7 @@ struct Work {
 }
 
 struct Call {
+    site: u32,
     resume: Work,
     long: bool,
     depth: u8,
@@ -255,6 +256,12 @@ pub(super) fn discover(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Re
                     let mut returned = next.facts;
                     returned.resume(&call.resume.facts, short.then_some((pc >> 16) as u8));
                     edge(call.resume.pc, "return", "stack");
+                    edges.insert(Edge {
+                        source: call.site,
+                        target: call.resume.pc,
+                        kind: "resume",
+                        evidence: "stack",
+                    });
                     work.push(Work {
                         state,
                         facts: returned,
@@ -336,6 +343,7 @@ pub(super) fn discover(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Re
                     continue;
                 }
                 calls.push(Call {
+                    site: pc,
                     depth,
                     resume: next.clone(),
                     long: op.name == "jsl",

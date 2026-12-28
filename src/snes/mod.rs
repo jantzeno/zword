@@ -10,7 +10,9 @@ mod discovery;
 mod export;
 mod facts;
 mod mapping;
+pub mod nav;
 mod trace;
+pub(crate) mod view;
 
 pub use export::export;
 

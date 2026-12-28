@@ -91,6 +91,12 @@ pub fn export(
     let max = (MAX_ROM + 512) as u64;
     let target = onecall::resolve_cli_target(store_path, input, max)?;
     let path = store::open_snapshot_with_max_bytes(store_path, &target.binary_id, Some(max))?;
+    let (path, saved) = super::view::inputs(store_path, path)?;
+    anyhow::ensure!(
+        saved.is_none() || trace.is_none(),
+        "a saved trace cannot be overridden"
+    );
+    let trace = trace.or(saved.as_deref());
     let mut file = File::open(path)?;
     let length = file.metadata()?.len();
     let (report, bytes) = super::read(&mut file, length)?;
