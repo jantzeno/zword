@@ -23,7 +23,7 @@ mod effects;
 mod render;
 mod special;
 
-const VERSION: u8 = 6;
+const VERSION: u8 = 7;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -101,6 +101,8 @@ struct Site {
     data_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     indexed: Option<(u32, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dispatch: Option<String>,
     targets: BTreeMap<u64, String>,
     next: Option<u64>,
     problem: Option<String>,
@@ -438,6 +440,22 @@ impl Index {
             } else {
                 let op = cpu::decode(b, site.input.state)
                     .map_err(|_| anyhow::anyhow!("unresolved instruction width at {address:#x}"))?;
+                if op.addr == cpu::Addr::PointerX && site.targets.len() > 1 {
+                    let base = (pc(p) as u32 & 0xff0000) | op.value;
+                    if let Some(q) = self.cart.offset(base)
+                        && self.code.cells[q].pointer
+                        && !self.code.cells[q].is_start()
+                    {
+                        site.dispatch = Some(
+                            self.cart
+                                .review
+                                .names
+                                .get(&q)
+                                .cloned()
+                                .unwrap_or_else(|| format!("data_{q:06X}")),
+                        );
+                    }
+                }
                 let base = match op.addr {
                     cpu::Addr::Ax | cpu::Addr::Ay => {
                         site.input.db.map(|bank| (u32::from(bank) << 16) | op.value)

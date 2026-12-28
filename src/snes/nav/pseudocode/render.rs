@@ -184,7 +184,7 @@ fn structure(rows: &mut [Row], ssa: &FunctionSsa, pool: &mut OriginTable, covera
             })
             && let Some((var, limit)) = rows[i - 1].stmt.comparison.clone()
             && matches!(var.as_str(), "X8" | "X16" | "Y8" | "Y16")
-            && cond == format!("{var} < {limit}")
+            && (cond == format!("{var} < {limit}") || cond == format!("{var} != {limit}"))
             && limit.starts_with("0x")
             && limit != "0x0"
             && rows[j - 1].stmt.code == format!("{var} = 0x0;")
@@ -239,6 +239,21 @@ fn structure(rows: &mut [Row], ssa: &FunctionSsa, pool: &mut OriginTable, covera
             }
         }
         let Some(cond) = cond else { continue };
+        if j > i + 1
+            && incoming[j] == 2
+            && follows(rows, j - 1)
+            && rows[j].rec.flow == "return"
+            && rows[j].stmt.code == "return;"
+            && rows[j].site.problem.is_none()
+            && rows[j].stmt.partial.is_none()
+            && !rows[j].site.delay
+            && follows(rows, i)
+        {
+            rows[i].stmt.code = format!("if ({cond}) return;");
+            rows[i].origin = pool.union(rows[i].origin, rows[j].origin);
+            rows[i].structured_edge = true;
+            continue;
+        }
         if j <= i + 1
             || !follows(rows, i)
             || !safe(rows, i, j)
@@ -573,8 +588,13 @@ pub(super) fn render(
             stmt.code.clone()
         };
         if structured && site.targets.len() > 1 && !site.delay {
+            let selector = site
+                .dispatch
+                .as_ref()
+                .map(|table| format!("bank(PBR, read16({table} + X))"))
+                .unwrap_or_else(|| "resolved_target()".into());
             lines.push(line(
-                format!("{indent}switch (resolved_target()) {{"),
+                format!("{indent}switch ({selector}) {{"),
                 row,
                 TokenKind::Keyword,
                 None,

@@ -624,3 +624,25 @@ fn concrete_condition_and_ram_updates() {
     assert!(d.cells[11].is_start() && !d.cells[10].is_start());
     assert!(walk(&[0xa5, 0, 0xd0, 1, 0xea, 0x60]).cells[4].is_start());
 }
+
+#[test]
+fn stack_register_roundtrips_preserve_only_proven_status() {
+    // Save a relative native stack pointer, discard a temporary word, restore P.
+    let b = [
+        0x18, 0xfb, 0xc2, 0x30, 0x08, 0xba, 0x48, 0x9a, 0xe2, 0x20, 0x28, 0xa9, 1, 2, 0x60,
+    ];
+    assert_eq!(walk(&b).cells[11].size, 3);
+    let b = [
+        0x18, 0xfb, 0xc2, 0x30, 0xa9, 0, 3, 0x1b, 0x08, 0x3b, 0xaa, 0xa9, 0, 4, 0x1b, 0x9a, 0xe2,
+        0x20, 0x28, 0xa9, 1, 2, 0x60,
+    ];
+    assert_eq!(walk(&b).cells[19].size, 3);
+    let mut unknown = b;
+    unknown[15] = 0xea;
+    assert!(!walk(&unknown).cells[19].is_start());
+    let b = [
+        0x18, 0xfb, 0xc2, 0x30, 0xa9, 0, 3, 0x1b, 0x08, 0xe2, 0x20, 0xa9, 0x20, 0x8d, 0, 3, 0x28,
+        0xa9, 1, 0x60,
+    ];
+    assert_eq!(walk(&b).cells[17].size, 2);
+}

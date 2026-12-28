@@ -6,6 +6,8 @@ pub(super) enum Value {
     #[default]
     Unknown,
     Constant(u16),
+    // A relative native SP, meaningful only within this frame.
+    Stack(u8),
     // Consecutive selector values, possibly scaled to a word table.
     Range {
         count: u8,
@@ -75,6 +77,8 @@ pub(super) struct Facts {
     damaged: bool,
     link: Option<(u16, Option<u8>)>,
     pub pulled_link: bool,
+    pub status_lost: bool,
+    suspended: Option<(u16, Vec<Saved>)>,
 }
 
 impl Facts {
@@ -84,13 +88,35 @@ impl Facts {
             ..Default::default()
         }
     }
-    pub fn captured(sample: &super::capture::Sample, state: State) -> Self {
+    pub fn captured(sample: &super::capture::Sample, state: State) -> anyhow::Result<Self> {
+        let mut stack = Vec::new();
+        if let Some(bytes) = &sample.stack_bytes {
+            let byte = match sample.opcode {
+                0x28 | 0xab => true,
+                0x2b => false,
+                0x68 => sample.status & 32 != 0,
+                0x7a | 0xfa => sample.status & 16 != 0,
+                _ => anyhow::bail!("stack_bytes requires a register or status pull"),
+            };
+            anyhow::ensure!(
+                sample.s.is_some()
+                    && bytes.len() == if byte { 2 } else { 4 }
+                    && bytes.bytes().all(|b| b.is_ascii_hexdigit()),
+                "invalid captured stack bytes or missing S"
+            );
+            let value = u16::from_str_radix(bytes, 16)?;
+            stack.push(Saved::Data(
+                Value::Constant(if byte { value } else { value.swap_bytes() }),
+                byte,
+            ));
+        }
         let val = |v: Option<u16>, byte| {
             v.map_or(Value::Unknown, |n| {
                 Value::Constant(if byte { n & 255 } else { n })
             })
         };
-        Self {
+        Ok(Self {
+            stack,
             dp: sample.dp,
             db: sample.db,
             a: val(sample.a, state.m == Some(true)),
@@ -100,7 +126,7 @@ impl Facts {
             decimal: (sample.status_mask.unwrap_or(255) & 8 != 0).then_some(sample.status & 8 != 0),
             sp: sample.s,
             ..Self::default()
-        }
+        })
     }
     pub fn interrupt() -> Self {
         Self {
@@ -138,6 +164,10 @@ impl Facts {
         }
         if self.decimal != other.decimal {
             self.decimal = None;
+        }
+        self.status_lost |= other.status_lost;
+        if self.suspended != other.suspended {
+            self.suspended = None;
         }
         if self.sp != other.sp {
             self.sp = None;
@@ -235,6 +265,12 @@ impl Facts {
     }
 
     pub fn enter(&mut self, resume: u32, long: bool) {
+        self.suspended = None;
+        for v in [&mut self.a, &mut self.x, &mut self.y] {
+            if matches!(v, Value::Stack(_)) {
+                *v = Value::Unknown;
+            }
+        }
         self.link = Some((
             (resume as u16).wrapping_sub(1),
             long.then_some((resume >> 16) as u8),
@@ -247,6 +283,12 @@ impl Facts {
     }
 
     pub fn resume(&mut self, caller: &Self, extra_bank: Option<u8>) {
+        self.suspended = None;
+        for v in [&mut self.a, &mut self.x, &mut self.y] {
+            if matches!(v, Value::Stack(_)) {
+                *v = Value::Unknown;
+            }
+        }
         self.stack.clone_from(&caller.stack);
         self.link = caller.link;
         self.pulled_link = caller.pulled_link;
@@ -426,6 +468,7 @@ impl Facts {
         self.high = None;
     }
     fn write_ram(&mut self, addr: Option<u32>, word: Option<u16>, width: Option<bool>) {
+        self.suspended = None;
         let Some(addr) = addr else {
             self.forget_memory();
             return;
@@ -448,6 +491,25 @@ impl Facts {
             let Some(key) = self.ram_key(addr + i) else {
                 continue;
             };
+            if let Some(s) = self.sp
+                && !self.stack.is_empty()
+            {
+                let mut p = s;
+                if self.stack.iter().rev().any(|item| {
+                    let n = if matches!(item, Saved::Data(_, false)) {
+                        2
+                    } else {
+                        1
+                    };
+                    (0..n).any(|_| {
+                        p = p.wrapping_add(1);
+                        self.ram_key(p.into()) == Some(key)
+                            || s >> 8 == 1 && self.ram_key(0x100 | u32::from(p & 255)) == Some(key)
+                    })
+                }) {
+                    self.invalidate();
+                }
+            }
             self.ram.retain(|&(p, _)| p != key);
             self.copies
                 .retain(|&(base, _, n)| !(base..base + n as u32).contains(&key));
@@ -618,6 +680,80 @@ impl Facts {
             }
         }
     }
+    fn stack_register(&self, small: Option<bool>) -> Value {
+        match (self.sp, small) {
+            (Some(s), Some(byte)) => Value::Constant(if byte { s & 255 } else { s }),
+            (None, Some(false)) => self.stack_bytes().map_or(Value::Unknown, Value::Stack),
+            _ => Value::Unknown,
+        }
+    }
+
+    fn set_sp(&mut self, v: Value, e: Option<bool>) {
+        if let (Value::Stack(depth), Some(false)) = (v, e) {
+            while self.stack_bytes().is_some_and(|n| n > depth) {
+                self.stack.pop();
+            }
+            if self.stack_bytes() == Some(depth) {
+                return;
+            }
+        }
+        let new = v
+            .number()
+            .zip(e)
+            .map(|(s, e)| if e { 0x100 | (s & 255) } else { s });
+        if new.is_some() && new == self.sp {
+            return;
+        }
+        if let Some((s, saved)) = self.suspended.take()
+            && new == Some(s)
+            && e == Some(false)
+        {
+            self.stack = saved;
+        } else {
+            if let (Some(s), Some(false)) = (self.sp, e)
+                && !self.stack.is_empty()
+            {
+                self.suspended = Some((s, std::mem::take(&mut self.stack)));
+            }
+            self.invalidate();
+        }
+        self.sp = new;
+    }
+
+    fn advance_sp(&mut self, op: Op, state: State) {
+        let width = |b: Option<bool>| b.map(|b| if b { 1i16 } else { 2 });
+        let delta = match op.name {
+            "pha" | "pla" => width(state.m),
+            "phx" | "phy" | "plx" | "ply" => width(state.x),
+            "php" | "plp" | "phb" | "plb" | "phk" => Some(1),
+            "phd" | "pld" | "pea" | "pei" | "per" | "jsr" | "rts" => Some(2),
+            "jsl" | "rtl" => Some(3),
+            _ => return,
+        };
+        let push = !op.name.starts_with("pl") && !matches!(op.name, "rts" | "rtl");
+        if push {
+            self.suspended = None;
+            if let (Some(s), Some(n), Some(e)) = (self.sp, delta, state.e) {
+                for i in 0..n {
+                    let addr = s.wrapping_sub(i as u16);
+                    self.write_ram(
+                        Some(if e {
+                            0x100 | u32::from(addr & 255)
+                        } else {
+                            addr.into()
+                        }),
+                        None,
+                        Some(true),
+                    );
+                }
+            }
+        }
+        self.sp = self.sp.zip(delta).zip(state.e).map(|((s, n), e)| {
+            let p = s.wrapping_add_signed(if push { -n } else { n });
+            if e { 0x100 | (p & 255) } else { p }
+        });
+    }
+
     pub fn step(&mut self, pc: u32, op: Op, state: State) -> State {
         self.interpret(pc, op, state, None)
     }
@@ -628,15 +764,7 @@ impl Facts {
         use Value::*;
         let mut next = state.after(op);
         self.split = self.split_pointer(op, state);
-        if op.name.starts_with("ph")
-            || op.name.starts_with("pl")
-            || matches!(
-                op.name,
-                "pea" | "pei" | "per" | "jsl" | "jsr" | "tcs" | "txs" | "rts" | "rtl" | "rti"
-            )
-        {
-            self.sp = None;
-        }
+        self.advance_sp(op, state);
         match op.name {
             "sed" => self.decimal = Some(true),
             "cld" => self.decimal = Some(false),
@@ -659,10 +787,19 @@ impl Facts {
         };
         match op.name {
             "php" => self.stack.push(Saved::Status(state, self.decimal)),
-            "plp" => match self.stack.pop() {
-                Some(Saved::Status(saved, decimal)) if saved.e == state.e && state.e.is_some() => {
+            "plp" => match self.stack.pop().or_else(|| {
+                let value = self.ram_value(self.sp?.into(), true)?;
+                self.invalidate();
+                Some(Saved::Data(Constant(value), true))
+            }) {
+                Some(Saved::Status(saved, decimal)) => {
                     self.decimal = decimal;
-                    next = saved
+                    next.c = saved.c;
+                    // E is not in the saved status. Emulation forces both widths.
+                    if state.e == Some(false) && saved.e == Some(false) {
+                        next.m = saved.m;
+                        next.x = saved.x;
+                    }
                 }
                 Some(Saved::Data(v, small)) => {
                     if !small {
@@ -704,7 +841,22 @@ impl Facts {
             "ply" => self.y = self.pop(index),
             "plb" => self.db = self.pop(Some(true)).number().map(|v| v as u8),
             "pld" => self.dp = self.pop(Some(false)).number(),
-            "txs" | "tcs" => self.invalidate(),
+            "txs" => self.set_sp(self.x, state.e),
+            "tcs" => self.set_sp(
+                if byte == Some(false) {
+                    self.a
+                } else {
+                    self.accumulator(state).map_or(Unknown, Constant)
+                },
+                state.e,
+            ),
+            "xce" if state.e != next.e => {
+                self.suspended = None;
+                self.sp = self
+                    .sp
+                    .zip(next.e)
+                    .map(|(s, e)| if e { 0x100 | (s & 255) } else { s });
+            }
             "lda" => {
                 let reg = if op.addr == Addr::Ay { self.y } else { self.x };
                 self.a = match (op.addr, reg, byte) {
@@ -725,7 +877,7 @@ impl Facts {
             }
             "ldx" => self.x = immediate,
             "ldy" => self.y = immediate,
-            "tsx" => self.x = Unknown,
+            "tsx" => self.x = self.stack_register(index),
             "dex" | "inx" | "dey" | "iny" => {
                 let v = if matches!(op.name, "dex" | "inx") {
                     &mut self.x
@@ -795,7 +947,8 @@ impl Facts {
                     .zip(byte)
                     .map_or(Unknown, |(d, _)| Constant(d & mask))
             }
-            "tsc" | "xba" => self.a = Unknown,
+            "tsc" => self.a = self.stack_register(byte),
+            "xba" => self.a = Unknown,
             "ora" | "eor" => {
                 self.a = self
                     .a
@@ -966,7 +1119,9 @@ impl Facts {
         self.zero = nz.map(|(v, _)| v == 0);
         self.negative = nz.map(|(v, small)| v & if small { 128 } else { 32768 } != 0);
         if matches!(op.name, "tdc" | "tsc" | "mvn" | "mvp") {
-            self.b = if op.name == "tdc" && byte == Some(true) {
+            self.b = if op.name == "tsc" && byte == Some(true) {
+                self.sp.map(|s| (s >> 8) as u8)
+            } else if op.name == "tdc" && byte == Some(true) {
                 self.dp.map(|d| (d >> 8) as u8)
             } else if matches!(op.name, "mvn" | "mvp") && byte == Some(true) {
                 Some(255)
@@ -1006,6 +1161,12 @@ impl Facts {
                     *v = Unknown;
                 }
             }
+        }
+        if op.name == "plp" {
+            self.status_lost = next.m.is_none() || next.x.is_none();
+        }
+        if next.m.is_some() && next.x.is_some() {
+            self.status_lost = false;
         }
         if self.stack.len() > 32 {
             self.invalidate();

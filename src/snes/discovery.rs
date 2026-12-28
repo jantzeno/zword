@@ -50,10 +50,13 @@ pub(crate) struct Inputs {
     pub dp: Option<u16>,
     pub decimal: Option<bool>,
     pub stack_bytes: Option<u8>,
+    #[serde(default)]
+    pub status_lost: bool,
     pub effective: Option<u32>,
 }
 impl Inputs {
     fn meet(&mut self, other: Self) {
+        self.status_lost |= other.status_lost;
         self.state.merge(other.state);
         if self.db != other.db {
             self.db = None;
@@ -253,7 +256,7 @@ fn walk(
             samples.push(Work {
                 pc: s.pc,
                 state,
-                facts: Facts::captured(s, state),
+                facts: Facts::captured(s, state)?,
                 caller: None,
             });
         }
@@ -529,6 +532,7 @@ fn walk(
             dp: facts.dp,
             decimal: facts.decimal,
             stack_bytes: facts.stack_bytes(),
+            status_lost: facts.status_lost,
             effective: facts.address(op),
         };
         inputs

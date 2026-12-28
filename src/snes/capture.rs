@@ -51,6 +51,7 @@ pub(super) struct Sample {
     pub x: Option<u16>,
     pub y: Option<u16>,
     pub s: Option<u16>,
+    pub stack_bytes: Option<String>,
     pub dp: Option<u16>,
     pub db: Option<u8>,
     pub next_pc: Option<u32>,

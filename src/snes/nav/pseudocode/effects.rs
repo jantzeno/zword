@@ -369,7 +369,9 @@ fn operand(op: Op, s: &Site, bits: u8) -> Operand {
         } else {
             pc
         };
-        address = format!("0x{ram:06X}");
+        if op.addr != Stack || !address.starts_with("local_") {
+            address = format!("0x{ram:06X}");
+        }
         if let Some(name) = &s.data_label {
             address = name.clone();
         }
@@ -436,6 +438,8 @@ pub(super) fn cpu(rec: &InstructionRecord, site: &Site) -> Result<Lifted> {
         Lifted::opaque(
             rec,
             match f.state.e {
+                _ if f.status_lost => "ambiguous register width (unknown status byte after PLP)",
+                _ if f.stack_bytes.is_none() => "ambiguous register width (unverified stack frame)",
                 None => {
                     "ambiguous register width (native/emulation paths disagree, select an entry mode)"
                 }

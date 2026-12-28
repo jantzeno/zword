@@ -162,6 +162,11 @@ decompilation pin and leaves discovery, reviews and assembly unchanged.
 Without a selection, conflicting widths produce an inline gap. Even a
 selected path may lose its width after a status pull from unknown memory.
 Use the instruction style or diagnostics to inspect the reason.
+A saved native stack position can recover an earlier status when the
+frame is intact. Overlapping writes and unknown stack changes can
+invalidate that evidence. Structured output can show conditional returns
+and switches with a known pointer table. Instruction style retains
+the original control transfers.
 
 ```sh
 zword decompile "$view" 0x008000 --snes-style instruction --text
@@ -315,6 +320,15 @@ in the value. Supply known registers as `a`, `x`, `y`, `s`, `dp` and
 must itself be observed in the selected evidence. Array order implies
 no control flow. Instruction bytes, widths, boundaries and register
 ranges are checked before the view is saved.
+
+At a pull instruction, a sample with a known `s` can also supply
+`stack_bytes` as hexadecimal bytes in pull order, starting at the next
+stack location. For example, `"opcode":40, "s":511, "stack_bytes":"20"`
+reports the status byte read by `PLP`. Supply exactly one byte for
+`PLP` or `PLB`, two for `PLD`, and the current register width for
+`PLA`, `PLX` or `PLY`. This is local evidence for that sample. A later
+pull needs its own evidence. Conflicting status restores can still
+leave an ambiguous width.
 
 A stream requires its stored payload `offset`. Optional fields are
 `pc`, stored `length`, `decoded_length` and destination `output_wram`

@@ -711,6 +711,7 @@ fn snes_structured_branch_loop_and_instruction_view() {
             "if (X8 == 0x1 && A8 == 0x2) {",
         ),
         (&[0xca, 0xd0, 0xfd, 0x60], "while (X8 != 0);"),
+        (&[0xc9, 2, 0xf0, 2, 0xa9, 3, 0x60], "if (A8 == 0x2) return;"),
         (
             &[0xe0, 3, 0xb0, 3, 0xe8, 0x80, 0xf9, 0x60],
             "while (X8 < 0x3) {",
@@ -736,7 +737,7 @@ fn snes_structured_branch_loop_and_instruction_view() {
                 "{text}"
             );
         }
-        if bytes[0] == 0xc9 {
+        if bytes.starts_with(&[0xc9, 3]) {
             assert!(text.contains("} else {"), "{text}");
             let proof = cli(
                 root,
@@ -1330,6 +1331,50 @@ fn spc_dsp_sample_write_is_a_candidate_only_on_page_zero() {
                 .iter()
                 .any(|r| r["offset"] == 0x600 && r["length"] == 9),
             found
+        );
+    }
+}
+
+#[test]
+fn status_sample_is_local_to_one_pull_and_selected_capture() {
+    let tmp = Scratch::new("snes-stack");
+    let root = &tmp.0;
+    fs::write(
+        root.join("rom"),
+        snes(&[0x60, 0x28, 0xa9, 1, 2, 0x28, 0xa9, 1, 2, 0x60]),
+    )
+    .unwrap();
+    let original = cli(root, &["snes-analyze", "rom"]);
+    let v = serde_json::json!({"version":2,"binary_id": original["parent_binary_id"],
+        "states":[{"pc":32769,"opcode":40,"status":48,"s":511,"emulation":false,"stack_bytes":"00"}]});
+    fs::write(root.join("capture"), v.to_string()).unwrap();
+    let args = ["snes-analyze", "rom", "--capture", "capture"];
+    let selected = cli(root, &args);
+    assert_eq!(selected["coverage"]["instructions"], 4, "{selected}");
+    assert_eq!(
+        cli(root, &["snes-analyze", "rom"])["coverage"]["instructions"],
+        1
+    );
+    for bad in [
+        serde_json::json!({"s":null}),
+        serde_json::json!({"stack_bytes":"0000"}),
+        serde_json::json!({"stack_bytes":"0x"}),
+        serde_json::json!({"pc":32768,"opcode":96}),
+    ] {
+        let mut invalid = v.clone();
+        invalid["states"][0]
+            .as_object_mut()
+            .unwrap()
+            .extend(bad.as_object().unwrap().clone());
+        fs::write(root.join("capture"), invalid.to_string()).unwrap();
+        assert!(
+            !Command::new(env!("CARGO_BIN_EXE_zword"))
+                .current_dir(root)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
         );
     }
 }
