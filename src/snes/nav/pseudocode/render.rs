@@ -587,11 +587,17 @@ pub(super) fn render(
         } else {
             stmt.code.clone()
         };
-        if structured && site.targets.len() > 1 && !site.delay {
+        if structured && !site.targets.is_empty() && site.single().is_none() && !site.delay {
             let selector = site
                 .dispatch
                 .as_ref()
-                .map(|table| format!("bank(PBR, read16({table} + X))"))
+                .map(|table| {
+                    if s.profile < 8 {
+                        format!("bank(PBR, read16({table} + X))")
+                    } else {
+                        table.clone()
+                    }
+                })
                 .unwrap_or_else(|| "resolved_target()".into());
             lines.push(line(
                 format!("{indent}switch ({selector}) {{"),
@@ -601,7 +607,12 @@ pub(super) fn render(
                 false,
             ));
             for (&dest, name) in &site.targets {
-                let action = if stmt.call {
+                let call = if site.calls.is_empty() {
+                    stmt.call
+                } else {
+                    site.calls.contains(&dest)
+                };
+                let action = if call {
                     format!("{name}(); break;")
                 } else {
                     format!("goto {name};")
@@ -609,13 +620,13 @@ pub(super) fn render(
                 lines.push(line(
                     format!("{indent}    case 0x{dest:X}: {action}"),
                     row,
-                    if stmt.call {
+                    if call {
                         TokenKind::Function
                     } else {
                         TokenKind::Label
                     },
-                    stmt.call.then_some((dest, name)),
-                    stmt.call,
+                    call.then_some((dest, name)),
+                    call,
                 ));
             }
             code = "    default: unknown_target(); }".into();
@@ -660,7 +671,7 @@ pub(super) fn render(
             row,
             kind,
             symbol,
-            stmt.call && site.targets.len() <= 1,
+            stmt.call && site.single().is_some(),
         ));
     }
     if structured {

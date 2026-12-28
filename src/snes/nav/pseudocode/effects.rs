@@ -157,7 +157,7 @@ impl Lifted {
         self.statement.call = call;
         self.statement.condition = condition.map(str::to_string);
         let Some((target, name)) = site.single() else {
-            self.statement.code = if site.targets.is_empty() {
+            self.statement.code = if site.targets.len() <= 1 {
                 "/* unresolved indirect transfer */".into()
             } else {
                 "/* multiple transfer targets */".into()
@@ -454,7 +454,7 @@ pub(super) fn cpu(rec: &InstructionRecord, site: &Site) -> Result<Lifted> {
     };
     match n {
         "jsr" | "jsl" | "jmp" | "jml" | "bra" | "brl" => {
-            out.transfer(site, op.is_call(), None, 24);
+            out.transfer(site, rec.flow == "call", None, 24);
             out.statement.indirect = matches!(op.addr, Pointer | PointerLong | PointerX);
         }
         _ if op.addr == Rel

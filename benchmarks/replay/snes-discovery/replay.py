@@ -80,6 +80,7 @@ def reference(root, rom, trace, size, capture=None):
                 require(raw == rom[pos:pos+expected[pos]], f'trace bytes differ at {pos:06X}')
             states.add((pos, op, mx, e))
     require(expected and states, 'missing reference instructions or observations')
+    pairs = set()
     with trace.open('x') as f:
         f.write('offset\topcode\tstatus_mx\temulation\tnext_offset\n')
         for row in sorted(states):
@@ -87,6 +88,8 @@ def reference(root, rom, trace, size, capture=None):
         starts = {r[0] for r in states}
         for row in sorted(edges):
             if row[:4] in states and row[4] in starts:
+                if row[1] in (0x6c, 0x7c, 0xdc, 0xfc):
+                    pairs.add((row[0], row[4]))
                 f.write('%06X\t%02X\t%02X\t%d\t%06X\n' % row)
     if capture is not None:
         # Captures establish individual byte mappings, not DMA lengths. Order
@@ -98,7 +101,7 @@ def reference(root, rom, trace, size, capture=None):
             capture['events'].append(dict(processor='65c816', pc=pc if pc >= 0 else None,
                                           access='transfer', space='vram', target=target, offset=offset,
                                           length=1, bytes=rom[offset:offset+1].hex()))
-    return expected, states
+    return expected, states, pairs
 
 
 def listing(project, rom, size=32768):
@@ -423,7 +426,7 @@ def replay(cli, root, tmp, ref, save_trace, snapshots, pseudocode, assets, save_
         if save_capture or assets:
             capture = dict(version=2, binary_id=run('snes-analyze', path)['parent_binary_id'],
                            events=[], states=[], streams=[])
-        expected, states = reference(project, rom, trace, len(rom) // summary['banks'], capture)
+        expected, states, pairs = reference(project, rom, trace, len(rom) // summary['banks'], capture)
         traced, evidence = build(path, rom, prefix, trace)
         if pseudocode or assets:
             saved = run('snes-analyze', path, '--trace', trace)
@@ -434,6 +437,15 @@ def replay(cli, root, tmp, ref, save_trace, snapshots, pseudocode, assets, save_
         observed = {r[0] for r in states}
         require(evidence['observed_starts'] == len(observed), 'wrong number of observed starts')
         require(observed <= traced.keys(), 'missing observed instructions')
+        def transfers(mode, result, count):
+            stats = result['indirect']
+            require(stats['observed_pairs'] == count, 'observed indirect transfer count differs')
+            require(stats['pairs'] == count + stats['pointer_pairs'] - stats['corroborated_pairs'],
+                    'indirect transfer accounting differs')
+            print(mode, 'indirect', json.dumps(stats, sort_keys=True))
+
+        transfers('static', summary, 0)
+        transfers('traced', evidence, len(pairs))
         for mode, starts in [('static', static), ('traced', traced)]:
             correct = sum(expected.get(pos) == size for pos, size in starts.items())
             print(f'{mode} precision {correct / len(starts):.2%}, recall {correct / len(expected):.2%}, '
@@ -445,7 +457,8 @@ def replay(cli, root, tmp, ref, save_trace, snapshots, pseudocode, assets, save_
             observed_view = run('snes-analyze', path, '--trace', trace, '--capture', source)
             require(observed_view['capture_events'] == sum(len(capture[k]) for k in
                     ('events', 'states', 'streams')), 'missing selected capture events')
-            assisted, _ = build(observed_view['binary_id'], rom, prefix)
+            assisted, selected_summary = build(observed_view['binary_id'], rom, prefix)
+            transfers('capture', selected_summary, len(pairs))
             require(all(expected.get(p) == n for p, n in assisted.items()), 'capture boundaries differ')
             require(observed <= assisted.keys(), 'capture dropped observed starts')
             streams = {s['offset'] for s in capture['streams']}

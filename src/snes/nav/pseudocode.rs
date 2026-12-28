@@ -23,7 +23,7 @@ mod effects;
 mod render;
 mod special;
 
-const VERSION: u8 = 7;
+const VERSION: u8 = 8;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -103,6 +103,8 @@ struct Site {
     indexed: Option<(u32, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dispatch: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    calls: BTreeSet<u64>,
     targets: BTreeMap<u64, String>,
     next: Option<u64>,
     problem: Option<String>,
@@ -113,7 +115,12 @@ struct Site {
 
 impl Site {
     fn single(&self) -> Option<(u64, &str)> {
-        if self.targets.len() != 1 {
+        if self.targets.len() != 1
+            || matches!(
+                self.problem.as_deref(),
+                Some("indirect_transfer" | "pointer_location")
+            )
+        {
             return None;
         }
         self.targets
@@ -261,6 +268,14 @@ impl Index {
                 }
             };
             for e in outgoing.remove(&p).unwrap_or_default() {
+                if e.kind == "pointer_source" {
+                    if let Some(q) = self.cart.offset(e.target)
+                        && self.code.cells[q].is_start()
+                    {
+                        notes.insert(format!("pointer written at {}", self.name(q)));
+                    }
+                    continue;
+                }
                 if e.kind == "dsp_write" {
                     let name = match e.target {
                         0x5d => "DIR".into(),
@@ -342,6 +357,16 @@ impl Index {
                 match e.kind {
                     "data" => {
                         asset_notes(&mut notes, q);
+                        if matches!(e.evidence, "pointer" | "pointer_column") {
+                            let name = self
+                                .cart
+                                .review
+                                .names
+                                .get(&q)
+                                .cloned()
+                                .unwrap_or_else(|| format!("data_{q:06X}"));
+                            notes.insert(format!("pointer source {name}"));
+                        }
                         if site.input.effective == Some(e.target) {
                             site.data_label = Some(
                                 self.cart
@@ -368,6 +393,7 @@ impl Index {
                     }
                     "call" => {
                         call = true;
+                        site.calls.insert(dest);
                         if c.gsu.is_none() && site.targets.is_empty() {
                             site.summary = self.leaf(q, self.rom[p]);
                         }
@@ -440,21 +466,25 @@ impl Index {
             } else {
                 let op = cpu::decode(b, site.input.state)
                     .map_err(|_| anyhow::anyhow!("unresolved instruction width at {address:#x}"))?;
-                if op.addr == cpu::Addr::PointerX && site.targets.len() > 1 {
+                if op.addr == cpu::Addr::PointerX && site.single().is_none() {
                     let base = (pc(p) as u32 & 0xff0000) | op.value;
                     if let Some(q) = self.cart.offset(base)
                         && self.code.cells[q].pointer
                         && !self.code.cells[q].is_start()
                     {
-                        site.dispatch = Some(
-                            self.cart
-                                .review
-                                .names
-                                .get(&q)
-                                .cloned()
-                                .unwrap_or_else(|| format!("data_{q:06X}")),
-                        );
+                        let name = self
+                            .cart
+                            .review
+                            .names
+                            .get(&q)
+                            .cloned()
+                            .unwrap_or_else(|| format!("data_{q:06X}"));
+                        site.dispatch = Some(format!("bank(PBR, read16({name} + X))"));
                     }
+                } else if op.addr == cpu::Addr::Pointer {
+                    site.dispatch = Some(format!("bank(PBR, read16(0x{:04X}))", op.value));
+                } else if op.addr == cpu::Addr::PointerLong {
+                    site.dispatch = Some(format!("read24(0x{:04X})", op.value));
                 }
                 let base = match op.addr {
                     cpu::Addr::Ax | cpu::Addr::Ay => {
@@ -480,7 +510,7 @@ impl Index {
                 }
                 (
                     op.text(None),
-                    if op.is_call() {
+                    if call || op.is_call() {
                         "call"
                     } else if matches!(op.name, "rts" | "rtl")
                         && !site.targets.is_empty()

@@ -363,9 +363,9 @@ fn walk(
             });
         }
     }
-    // Explore explicit samples before joining their facts with unobserved inputs.
+    // Drain vector paths first. Partial samples must neither erase nor inherit their facts.
     samples.sort_by_key(|w| w.sample_next.is_some());
-    work.extend(samples);
+    let mut capturing = false;
     let focused = focus.is_some();
     if let Some((_, seed)) = focus {
         work.clear();
@@ -416,6 +416,10 @@ fn walk(
     }) = active
         .pop_front()
         .or_else(|| work.pop())
+        .or_else(|| {
+            capturing = !samples.is_empty();
+            samples.pop()
+        })
         .or_else(|| observed.next())
     {
         let mut schedule = |job: Work| {
@@ -479,6 +483,7 @@ fn walk(
             caller,
             [state.e, state.m, state.x],
             facts.turn,
+            capturing,
             sample_next,
         );
         if let Some((old, known)) = visited.get_mut(&key) {
@@ -835,9 +840,11 @@ fn walk(
             continue;
         }
         let mut targets = Vec::new();
-        if indirect && op.addr != Addr::PointerX {
-            for i in 0..if op.addr == Addr::PointerLong { 3 } else { 2 } {
-                if let Some(writer) = next.facts.writer(op.value + i) {
+        let pointer = pointer_span(pc, op, next.facts.x);
+        let width = if op.addr == Addr::PointerLong { 3 } else { 2 };
+        if let Some((addr, 1)) = pointer {
+            for i in 0..width {
+                if let Some(writer) = next.facts.writer(addr + i as u32) {
                     edge(writer, "pointer_source", "ram_write");
                 }
             }
@@ -848,7 +855,6 @@ fn walk(
         } else if let Some(set) = reviewed {
             targets.extend(set);
         } else if indirect {
-            let width = if op.addr == Addr::PointerLong { 3 } else { 2 };
             let split = next
                 .facts
                 .split
@@ -883,8 +889,10 @@ fn walk(
                     }
                 }
                 (None, entries)
+            } else if let Some(span) = pointer {
+                pointers(cart, rom, pc, width, span, &next.facts)
             } else {
-                pointers(cart, rom, pc, op, &next.facts)
+                (None, vec![])
             };
             if let Some((p, n)) = slot {
                 edge(cart.canonical(p), "data", "pointer");
@@ -893,7 +901,7 @@ fn walk(
                     site,
                     offset: p,
                     length: n,
-                    width: if op.addr == Addr::PointerLong { 3 } else { 2 },
+                    width,
                     kind: "pointers",
                     target: None,
                     sa1: next.facts.sa1,
@@ -980,6 +988,7 @@ fn walk(
                         caller,
                         [next.state.e, next.state.m, next.state.x],
                         next.facts.turn,
+                        capturing,
                         None,
                     ))
                     .is_some_and(|(_, old)| next.facts.changed_selector(old))
@@ -1073,30 +1082,39 @@ fn walk(
     })
 }
 
-// The indirect operand is in bank zero unless indexed by X. A short
-// target always retains PBR, even when its pointer is in another bank.
+// Only an indexed pointer is fetched in the program bank.
+fn pointer_span(pc: u32, op: Op, x: Value) -> Option<(u32, u8)> {
+    match op.addr {
+        Addr::Pointer | Addr::PointerLong => Some((op.value, 1)),
+        Addr::PointerX => {
+            let (index, count) = match x {
+                Value::Constant(n) => (n, 1),
+                Value::Range {
+                    start,
+                    count,
+                    stride: 2,
+                } => (start, count),
+                _ => return None,
+            };
+            Some((
+                (pc & 0xff0000) | u32::from((op.value as u16).wrapping_add(index)),
+                count,
+            ))
+        }
+        _ => None,
+    }
+}
+
+// A short target always retains PBR, even when its pointer is in another bank.
 fn pointers(
     cart: &Cartridge,
     rom: &[u8],
     pc: u32,
-    op: Op,
+    width: usize,
+    (addr, count): (u32, u8),
     facts: &Facts,
 ) -> (Option<(usize, usize)>, Vec<u32>) {
     let bank = pc & 0xff0000;
-    let width = if op.addr == Addr::PointerLong { 3 } else { 2 };
-    let (addr, count) = if op.addr == Addr::PointerX {
-        match facts.x {
-            Value::Constant(n) => (bank | (op.value as u16).wrapping_add(n) as u32, 1),
-            Value::Range {
-                start,
-                count,
-                stride: 2,
-            } => (bank | (op.value as u16).wrapping_add(start) as u32, count),
-            _ => return (None, vec![]),
-        }
-    } else {
-        (op.value, 1)
-    };
     if count == 1
         && let Some(low) = facts.ram_value(addr, false)
     {

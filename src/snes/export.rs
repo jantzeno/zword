@@ -8,7 +8,7 @@ use crate::{onecall, store};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{BufWriter, Write},
     path::Path,
@@ -92,6 +92,51 @@ fn instruction(
     }
     writeln!(out)?;
     Ok(())
+}
+
+fn indirect_summary(cart: &Cartridge, rom: &[u8], code: &discovery::Discovery) -> Value {
+    let mut observed = BTreeSet::new();
+    let mut inferred = BTreeSet::new();
+    let mut calls = BTreeSet::new();
+    let mut writers = BTreeSet::new();
+    let mut resumes = BTreeSet::new();
+    for e in &code.edges {
+        if cart.spc.is_some() || !matches!(e.kind, "call" | "branch" | "pointer_source" | "resume")
+        {
+            continue;
+        }
+        let (Some(a), Some(b)) = (cart.offset(e.source), cart.offset(e.target)) else {
+            continue;
+        };
+        if ![a, b]
+            .into_iter()
+            .all(|i| code.cells[i].is_start() && code.cells[i].gsu.is_none())
+        {
+            continue;
+        }
+        if e.evidence == "observed_resume" {
+            resumes.insert((a, b));
+        } else if matches!(rom[a], 0x6c | 0x7c | 0xdc | 0xfc) {
+            match e.evidence {
+                "observed" => {
+                    observed.insert((a, b));
+                }
+                "pointer" => {
+                    inferred.insert((a, b));
+                }
+                "stack_call" => {
+                    calls.insert((a, b));
+                }
+                "ram_write" => {
+                    writers.insert((a, b));
+                }
+                _ => {}
+            }
+        }
+    }
+    json!({"pairs":inferred.union(&observed).count(),"pointer_pairs":inferred.len(),
+        "observed_pairs":observed.len(),"corroborated_pairs":inferred.intersection(&observed).count(),
+        "pointer_writers":writers.len(),"stack_calls":calls.len(),"observed_resumes":resumes.len()})
 }
 
 /// Generate a new local project. No assembler is invoked and the source
@@ -315,6 +360,7 @@ pub fn export_at(
     let is_spc = cart.spc.is_some();
     let summary = json!({
         "unresolved_transfers":candidates.clone().count(),
+        "indirect":indirect_summary(cart,rom,&discovery),
         "observed_successors":discovery.edges.iter().filter(|e|e.evidence=="observed").count(),
         "binary_id":target.binary_id,"revision":cart.review.revision,"snes":report,"banks":banks,
         "instructions":instructions,"sa1_instructions":cells.iter().filter(|c|c.sa1 && c.is_start()).count(),"superfx_instructions":superfx_instructions,"observed_starts":observed,"observed_states":states,

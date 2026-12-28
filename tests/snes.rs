@@ -1583,6 +1583,8 @@ fn snes_witnessed_call_resumes_only_its_matching_frame() {
     fs::write(root.join("trace"), trace).unwrap();
     let v = cli(root, &["snes-analyze", "rom", "--trace", "trace"]);
     let id = v["binary_id"].as_str().unwrap();
+    let exported = cli(root, &["snes-export", id, "--output", "traced"]);
+    assert_eq!(exported["indirect"]["observed_resumes"], 2, "{exported}");
     let caller = cli(root, &["function-at", id, "0x8004"]);
     assert_eq!(caller["function"]["rom_offset"], 0, "{caller}");
     let other = cli(root, &["function-at", id, "0x8014"]);
@@ -1590,6 +1592,13 @@ fn snes_witnessed_call_resumes_only_its_matching_frame() {
     let code = cli(root, &["decompile", id, "0x8000", "--detail", "full"]);
     assert!(
         code["pseudocode"].as_str().unwrap().contains("return;"),
+        "{code}"
+    );
+    assert!(
+        code["pseudocode"]
+            .as_str()
+            .unwrap()
+            .contains("unknown_target()"),
         "{code}"
     );
     let solitary = trace
@@ -1633,5 +1642,138 @@ fn snes_capture_pairs_each_jump_with_its_own_registers() {
     for addr in ["0x8060", "0x8063"] {
         let x = cli(root, &["xrefs", r["binary_id"].as_str().unwrap(), addr]);
         assert_eq!(x["total"], 1, "{x}");
+    }
+}
+
+#[test]
+fn snes_combines_transfer_proofs_without_duplicate_calls() {
+    let tmp = Scratch::new("snes-indirect-call");
+    let root = &tmp.0;
+    fs::write(
+        root.join("rom"),
+        snes(&[0xf4, 5, 0x80, 0x6c, 7, 0x80, 0x60, 9, 0x80, 0x60]),
+    )
+    .unwrap();
+    fs::write(
+        root.join("trace"),
+        "offset\topcode\tstatus_mx\temulation\tnext_offset\n3\t6C\t30\t1\t9\n9\t60\t30\t1\t-\n",
+    )
+    .unwrap();
+    let saved = cli(root, &["snes-analyze", "rom", "--trace", "trace"]);
+    let id = saved["binary_id"].as_str().unwrap();
+    let refs = cli(root, &["xrefs", id, "0x808009"]);
+    assert_eq!(refs["total"], 1, "{refs}");
+    let r = &refs["references"][0];
+    assert_eq!(r["kind"], "call");
+    assert_eq!(
+        r["evidence_sources"],
+        serde_json::json!(["observed", "pointer", "stack_call"])
+    );
+    for (cmd, addr) in [("callers", "0x8009"), ("callees", "0x8000")] {
+        let out = cli(root, &[cmd, id, addr]);
+        assert_eq!(out["total"], 1, "{out}");
+        assert_eq!(out[cmd][0]["site_count"], 1);
+    }
+    let c = cli(root, &["decompile", id, "0x8000", "--detail", "full"]);
+    let text = c["pseudocode"].as_str().unwrap();
+    assert!(
+        text.contains("L000009()") && text.contains("return;"),
+        "{text}"
+    );
+    let out = cli(root, &["snes-export", id, "--output", "out"]);
+    let metrics = &out["indirect"];
+    for key in [
+        "pairs",
+        "corroborated_pairs",
+        "observed_pairs",
+        "pointer_pairs",
+        "stack_calls",
+    ] {
+        assert_eq!(metrics[key], 1, "{metrics}");
+    }
+    // The same jump has a second observed destination without a proved return.
+    fs::write(
+        root.join("mixed"),
+        "offset\topcode\tstatus_mx\temulation\tnext_offset\n3\t6C\t30\t1\t6\n6\t60\t30\t1\t-\n",
+    )
+    .unwrap();
+    let mixed = cli(root, &["snes-analyze", "rom", "--trace", "mixed"]);
+    let c = cli(
+        root,
+        &[
+            "decompile",
+            mixed["binary_id"].as_str().unwrap(),
+            "0x8000",
+            "--detail",
+            "full",
+        ],
+    );
+    let text = c["pseudocode"].as_str().unwrap();
+    for piece in [
+        "switch (bank(PBR, read16(0x8007)))",
+        "L000009(); break;",
+        "goto L000006;",
+        "unknown_target()",
+    ] {
+        assert!(text.contains(piece), "{text}");
+    }
+}
+
+#[test]
+fn snes_pointer_writer_is_a_reference_only() {
+    let tmp = Scratch::new("snes-pointer-writer");
+    let root = &tmp.0;
+    let mut b = vec![0x18, 0xfb, 0xc2, 0x30, 0xa9, 16, 0x80, 0x85, 8, 0x6c, 8, 0];
+    b.resize(16, 0);
+    b.push(0x60);
+    fs::write(root.join("rom"), snes(&b)).unwrap();
+    let saved = cli(root, &["snes-analyze", "rom"]);
+    let id = saved["binary_id"].as_str().unwrap();
+    let refs = cli(root, &["xrefs", id, "0x8007"]);
+    assert_eq!(refs["references"][0]["kind"], "pointer_source", "{refs}");
+    let refs = cli(root, &["xrefs", id, "0x8010"]);
+    assert_eq!(
+        refs["references"][0]["pointer_writers"],
+        serde_json::json!(["0x8007"]),
+        "{refs}"
+    );
+    assert_eq!(cli(root, &["callers", id, "0x8000"])["total"], 0);
+    let c = cli(root, &["decompile", id, "0x8000", "--detail", "full"]);
+    assert!(
+        c["pseudocode"]
+            .as_str()
+            .unwrap()
+            .contains("pointer written at L000007"),
+        "{c}"
+    );
+
+    // LDX #2 then JSR ($0006,X) reads the same word at $0008.
+    b[9..16].copy_from_slice(&[0xa2, 2, 0, 0xfc, 6, 0, 0x60]);
+    fs::write(root.join("indexed"), snes(&b)).unwrap();
+    let v = cli(root, &["snes-analyze", "indexed"]);
+    let refs = cli(root, &["xrefs", v["binary_id"].as_str().unwrap(), "0x8010"]);
+    assert_eq!(refs["references"][0]["kind"], "call", "{refs}");
+    assert_eq!(
+        refs["references"][0]["pointer_writers"],
+        serde_json::json!(["0x8007"])
+    );
+}
+
+#[test]
+fn snes_capture_and_vector_keep_independent_selectors() {
+    let tmp = Scratch::new("snes-capture-selectors");
+    let root = &tmp.0;
+    let mut rom = snes(&[0xa2, 0, 0x7c, 16, 0x80]);
+    rom[16..22].copy_from_slice(&[20, 0x80, 21, 0x80, 0x60, 0x60]);
+    fs::write(root.join("rom"), rom).unwrap();
+    let v = cli(root, &["snes-analyze", "rom"]);
+    let capture = serde_json::json!({"version":2,"binary_id":v["parent_binary_id"],"states":[
+        {"pc":32770,"opcode":124,"status":48,"emulation":true,"x":2}
+    ]});
+    fs::write(root.join("sample"), capture.to_string()).unwrap();
+    let saved = cli(root, &["snes-analyze", "rom", "--capture", "sample"]);
+    for addr in ["0x8014", "0x8015"] {
+        let x = cli(root, &["xrefs", saved["binary_id"].as_str().unwrap(), addr]);
+        assert_eq!(x["references"][0]["evidence"], "pointer", "{x}");
     }
 }

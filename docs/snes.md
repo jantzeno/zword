@@ -80,7 +80,18 @@ A routine owns instructions reachable from its entry, including disjoint
 blocks. Shared tails and intervening data can have no unique owner. Results
 are partial because undiscovered code can add routines and references.
 Names use headerless ROM offsets. References retain the encoded CPU address
-even when a query uses a mirror.
+even when a query uses a mirror. A transfer has one row per mapped
+site, destination and kind. `evidence` gives the primary reason and
+`evidence_sources` lists the supporting observations and deductions.
+A matching return identifies a `call` with `stack_call` evidence.
+Other destinations of the jump can remain branches.
+
+For a jump through RAM, `pointer_writers` lists stores seen at that
+dispatch site across the analyzed paths. Query a store address with
+`xrefs` to see its `pointer_source` references. These references do
+not add callers. Pseudocode also names the stores and ROM pointer
+sources. A dispatch with remaining uncertainty keeps an unknown
+default even when just one target has been observed.
 
 ## Review uncertain code
 
@@ -557,15 +568,18 @@ writing instruction must each agree to retain that fact. Index changes
 preserve a proven range only when the result fits the register.
 
 A single observed indirect destination can carry the caller's facts
-when both ends agree with its CPU mode. A capture with `next_pc`
-pairs the destination with that sample's registers. Multiple compatible
+when both ends agree with its CPU mode. The walk keeps partial
+register samples separate from vector paths so each can independently
+establish a selector. A capture with `next_pc` pairs the destination
+with that sample's registers. Multiple compatible
 destinations without such a pairing remain independent starts. A
 witnessed return can confirm a matching continuation on the stack.
 
 A known address pushed onto the stack can prove a computed return
 destination. A jump through a pointer can act as a call when the
 callee consumes that pushed return frame and resumes immediately after
-the jump. An unmatched push alone does not establish a call. An adjusted return address can skip inline data.
+the jump. An unmatched push alone does not establish a call.
+An adjusted return address can skip inline data.
 Loops with changing selectors or RAM can take up to 32 extra paths
 and 4,096 additional steps per walk. The per-path write budget is 64 KiB.
 Call depth is limited to 32 with up to 64 contexts for a given call site,
@@ -578,6 +592,16 @@ The export summary distinguishes observed, inferred, pointer, header,
 conflicting and unclassified bytes. `analysis.json` includes the first
 4,096 issues by headerless offset. A partial analysis can still reproduce
 the input exactly. SNES sweeps are unsupported.
+
+The export summary and `analysis.json` include `indirect` counters for
+65C816 indirect jumps and calls. `pairs` counts distinct mapped
+instruction pairs with pointer or observed evidence. The overlap is
+`corroborated_pairs`. `pointer_writers` counts distinct jump-to-store
+links and `stack_calls` counts destinations confirmed by a constructed
+return frame. `observed_resumes` counts call-to-continuation pairs
+confirmed by a witnessed return, including returns from direct calls.
+These counters describe the selected view. A trace can make more
+pointer reads reachable.
 
 ## Add instruction observations
 

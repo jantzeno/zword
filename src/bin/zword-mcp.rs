@@ -19786,6 +19786,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn snes_xrefs_group_indirect_call_evidence() -> Result<()> {
+        let scratch = native_fixtures::Scratch::new("snes-indirect");
+        let root = scratch.0.join("store");
+        let rom = scratch.0.join("cartridge");
+        fs::write(
+            &rom,
+            native_fixtures::snes(&[0xf4, 5, 0x80, 0x6c, 7, 0x80, 0x60, 9, 0x80, 0x60]),
+        )?;
+        let id = store::snapshot_input(&rom, &root, 0x8000)?.binary_id;
+        let service = test_service_with_store(root);
+        let page = structured(service.xrefs(references(by_id(&id), at("0x8009"))).await);
+        assert_eq!(page["total"], 1, "{page}");
+        assert_eq!(page["references"][0]["kind"], "call");
+        assert_eq!(
+            page["references"][0]["evidence_sources"],
+            json!(["pointer", "stack_call"])
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn snes_saved_view_lists_reachable_routines() -> Result<()> {
         let scratch = native_fixtures::Scratch::new("snes-view");
         let root = scratch.0.join("store");

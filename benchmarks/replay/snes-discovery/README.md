@@ -63,6 +63,13 @@ lengths with the listing. Precision is the matching count divided by all
 emitted CPU instructions. Recall divides the same count by all reference
 instructions. A matching rebuild alone cannot establish code boundaries.
 
+Each reference view also reports distinct indirect site and destination
+pairs, the overlap between observed and pointer-derived pairs, RAM
+writer links, calls identified by return frames and matching observed
+continuations. The replay checks the distinct observed pair count
+against the input trace after filtering out unobserved endpoints.
+These counts measure relationships separately from instruction recall.
+
 To retain the normalized observations, add `--save-trace /private/states.tsv`.
 Choose a new file outside the input and reference directories. Pass the
 result to `snes-export --trace` to repeat the analysis locally.

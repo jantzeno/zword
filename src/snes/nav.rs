@@ -208,7 +208,28 @@ impl Index {
         Ok(index)
     }
 
-    fn from_code(id: &str, cart: Cartridge, code: Discovery) -> Self {
+    fn from_code(id: &str, cart: Cartridge, mut code: Discovery) -> Self {
+        // A matching return upgrades just that dispatch arm, including mirrored observations.
+        let calls: BTreeSet<_> = code
+            .edges
+            .iter()
+            .filter(|e| e.evidence == "stack_call")
+            .filter_map(|e| endpoints(&cart, e))
+            .collect();
+        if !calls.is_empty() {
+            code.edges = code
+                .edges
+                .into_iter()
+                .map(|mut e| {
+                    if e.kind == "branch"
+                        && endpoints(&cart, &e).is_some_and(|pair| calls.contains(&pair))
+                    {
+                        e.kind = "call";
+                    }
+                    e
+                })
+                .collect();
+        }
         let start = |pc| cart.offset(pc).filter(|&i| code.cells[i].is_start());
         let mut entries: BTreeSet<_> = cart
             .vectors
@@ -576,12 +597,13 @@ impl Index {
         let Some(target) = target.filter(|&i| self.owner(i).is_none_or(|p| self.visible(p))) else {
             return Ok(json!({"status":"not_found","binary_id":self.id,"source":"snes_discovery"}));
         };
-        let mut groups = BTreeMap::<usize, BTreeSet<u32>>::new();
-        let mut refs = Vec::new();
+        let mut groups = BTreeMap::<usize, BTreeMap<usize, u32>>::new();
+        let mut writers = BTreeMap::<usize, BTreeSet<String>>::new();
+        let mut refs = BTreeMap::new();
         for edge in &self.code.edges {
             if !matches!(
                 edge.kind,
-                "call" | "branch" | "data" | "launch" | "sa1_launch"
+                "call" | "branch" | "data" | "launch" | "sa1_launch" | "pointer_source"
             ) {
                 continue;
             }
@@ -593,12 +615,26 @@ impl Index {
             }
             let caller = self.owner(a);
             if direction == "references" {
+                if edge.kind == "pointer_source" && self.code.cells[b].is_start() {
+                    writers
+                        .entry(a)
+                        .or_default()
+                        .insert(hex(edge.target.into()));
+                }
                 if b == target {
-                    refs.push((edge, caller));
+                    // Keep distinct data accesses, coalesce proofs of the same transfer.
+                    let access = (edge.kind == "data").then_some(edge.evidence);
+                    let (primary, sources) = refs
+                        .entry((a, edge.kind, access))
+                        .or_insert_with(|| (edge, BTreeSet::new()));
+                    sources.insert(edge.evidence);
+                    if edge.evidence == "stack_call" || primary.evidence == "observed" {
+                        *primary = edge;
+                    }
                 }
                 continue;
             }
-            if edge.kind == "data" {
+            if matches!(edge.kind, "data" | "pointer_source") {
                 continue;
             }
             if let (Some(from), Some(to)) = (caller, self.owner(b)) {
@@ -611,7 +647,7 @@ impl Index {
                     (from, to)
                 };
                 if Some(key) == self.owner(target) {
-                    groups.entry(other).or_default().insert(edge.source);
+                    groups.entry(other).or_default().insert(a, edge.source);
                 }
             }
         }
@@ -620,11 +656,15 @@ impl Index {
                 direction,
                 offset,
                 limit,
-                refs.into_iter().map(|(e, f)| {
-                    json!({
+                refs.into_iter().map(|((a, _, _), (e, sources))| {
+                    let mut row = json!({
                         "site":hex(e.source.into()),"target":hex(e.target.into()),"kind":e.kind,
-                        "source_architecture":architecture(&self.cart,e.evidence.starts_with("gsu"),self.cart.offset(e.source).is_some_and(|i|self.code.cells[i].sa1)),"target_architecture":architecture(&self.cart,e.evidence.starts_with("gsu")||e.kind=="launch",self.cart.offset(e.target).is_some_and(|i|self.code.cells[i].sa1)),"evidence":e.evidence,"function":f.map(|i|self.row(i))
-                    })
+                        "source_architecture":architecture(&self.cart,e.evidence.starts_with("gsu"),self.cart.offset(e.source).is_some_and(|i|self.code.cells[i].sa1)),"target_architecture":architecture(&self.cart,e.evidence.starts_with("gsu")||e.kind=="launch",self.cart.offset(e.target).is_some_and(|i|self.code.cells[i].sa1)),"evidence":e.evidence,"evidence_sources":sources,"function":self.owner(a).map(|i|self.row(i))
+                    });
+                    if matches!(e.kind,"call"|"branch") && let Some(sites) = writers.get(&a) {
+                        row["pointer_writers"] = json!(sites);
+                    }
+                    row
                 }),
             )?
         } else {
@@ -637,7 +677,7 @@ impl Index {
                     row["site_count"] = json!(sites.len());
                     row["sites"] = json!(
                         sites
-                            .into_iter()
+                            .into_values()
                             .take(16)
                             .map(|s| hex(s.into()))
                             .collect::<Vec<_>>()
