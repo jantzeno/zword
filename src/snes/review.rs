@@ -275,7 +275,7 @@ impl Review {
                             && (p + length <= cart.header().start || p >= cart.header().end),
                         "asset out of range or overlaps header"
                     );
-                    params.check(&format)?;
+                    params.check(&format, length)?;
                     out.assets.insert(key.clone(), (p, length, format, params));
                 }
                 Decision::Reject { asset } => {

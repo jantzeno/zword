@@ -3025,6 +3025,10 @@ impl SnesBrowseRequest {
 struct SnesAssetRequest {
     binary_id: String,
     key: String,
+    /// Page through a fixed-width table.
+    records: Option<bool>,
+    /// Page through references to this zero-based record.
+    record: Option<usize>,
     revision: Option<u64>,
     offset: Option<usize>,
     limit: Option<usize>,
@@ -6358,7 +6362,7 @@ impl Zword {
     }
     #[tool(
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "Read a SNES asset by key, preview metadata and paged references."
+        description = "Read a SNES asset, page records with records=true or filter references by record index."
     )]
     async fn snes_asset(&self, Parameters(r): Parameters<SnesAssetRequest>) -> CallToolResult {
         self.run(
@@ -6366,11 +6370,14 @@ impl Zword {
             None,
             Some(r.binary_id.clone()),
             move |state, _| {
-                zword::snes::nav::Index::for_assets(&state.store, &r.binary_id, r.revision)?.asset(
-                    &r.key,
-                    r.offset.unwrap_or(0),
-                    r.limit.unwrap_or(50),
-                )
+                zword::snes::nav::Index::for_assets(&state.store, &r.binary_id, r.revision)?
+                    .asset_page(
+                        &r.key,
+                        r.offset.unwrap_or(0),
+                        r.limit.unwrap_or(50),
+                        r.records.unwrap_or(false),
+                        r.record,
+                    )
             },
         )
         .await
@@ -19814,7 +19821,7 @@ mod tests {
         let pending = structured(service.snes_candidates(Parameters(request)).await);
         assert_eq!(pending["revision"], 1);
         let view = &saved["binary_id"];
-        let args = json!({"binary_id":view,"expected_revision":1,"edits":[{"key":"swatch","kind":"asset","address":"8010","length":2,"format":"palette"}]});
+        let args = json!({"binary_id":view,"expected_revision":1,"edits":[{"key":"swatch","kind":"asset","address":"8010","length":2,"format":"palette"},{"key":"rows","kind":"asset","address":"8020","length":12,"format":"records","params":{"width":4}}]});
         let result = structured(
             service
                 .snes_refine(Parameters(serde_json::from_value(args)?))
@@ -19862,6 +19869,31 @@ mod tests {
             )?))
             .await;
         assert_eq!(small.is_error, Some(true));
+        let rows = json!({"binary_id":view,"key":"cpu-rows"});
+        let mut req = rows.clone();
+        req["records"] = json!(true);
+        req["offset"] = json!(2);
+        let page = structured(
+            service
+                .snes_asset(Parameters(serde_json::from_value(req)?))
+                .await,
+        );
+        assert_eq!(page["total"], 3);
+        assert_eq!(page["records"][0]["offset"], 40);
+        let mut req = rows.clone();
+        req["record"] = json!(1);
+        let page = structured(
+            service
+                .snes_asset(Parameters(serde_json::from_value(req)?))
+                .await,
+        );
+        assert_eq!(page["record"]["offset"], 36);
+        let extracted = structured(
+            service
+                .snes_extract(Parameters(serde_json::from_value(rows)?))
+                .await,
+        );
+        assert_eq!(extracted["children"].as_array().unwrap().len(), 2);
         for style in ["instruction", "structured"] {
             let args = json!({"binary_id":saved["binary_id"],"address":"0x8004","snes_style":style,"snes_mode":"m16x16","detail":"full"});
             let answer = structured(

@@ -1351,6 +1351,8 @@ fn status_sample_is_local_to_one_pull_and_selected_capture() {
     let args = ["snes-analyze", "rom", "--capture", "capture"];
     let selected = cli(root, &args);
     assert_eq!(selected["coverage"]["instructions"], 4, "{selected}");
+    assert_eq!(selected["coverage"]["native_status_pulls"], 2);
+    assert_eq!(selected["coverage"]["known_widths_after_pull"], 1);
     assert_eq!(
         cli(root, &["snes-analyze", "rom"])["coverage"]["instructions"],
         1
@@ -1377,4 +1379,153 @@ fn status_sample_is_local_to_one_pull_and_selected_capture() {
                 .success()
         );
     }
+}
+
+#[test]
+fn snes_record_tables_page_references_and_export_one_index() {
+    let tmp = Scratch::new("snes-records");
+    let root = &tmp.0;
+    let mut rom = snes(&[
+        0xad, 0x40, 0x80, 0xad, 0x41, 0x80, 0xad, 0x42, 0x80, 0xad, 0x41, 0x80, 0xa5, 0x10, 0x29,
+        3, 0x0a, 0xaa, 0xbd, 0x50, 0x80, 0xbd, 0x51, 0x80, 0xbd, 0x60, 0x80, 0x60,
+    ]);
+    rom[64..67].copy_from_slice(&[2, 4, 6]);
+    fs::write(root.join("cart"), [&[0; 512][..], &rom].concat()).unwrap();
+    let v = cli(root, &["snes-analyze", "cart"]);
+    let id = v["binary_id"].as_str().unwrap();
+    let rows = cli(root, &["snes-assets", id, "--kind", "records"]);
+    assert_eq!(rows["total"], 2, "{rows}");
+    let table = |p: usize| {
+        rows["assets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["offset"] == p)
+            .unwrap()["key"]
+            .as_str()
+            .unwrap()
+    };
+    let key = table(64);
+    let page = cli(
+        root,
+        &[
+            "snes-asset",
+            id,
+            key,
+            "--records",
+            "--offset",
+            "1",
+            "--limit",
+            "1",
+        ],
+    );
+    assert_eq!(page["records"][0]["file_offset"], 577);
+    assert_eq!(page["records"][0]["reference_count"], 2);
+    assert_eq!(page["next_offset"], 2);
+    let refs = cli(
+        root,
+        &["snes-asset", id, key, "--record", "1", "--limit", "1"],
+    );
+    assert_eq!(refs["total"], 2);
+    assert_eq!(refs["references"][0]["offset"], 65);
+    let fields = cli(root, &["snes-asset", id, table(80), "--record", "3"]);
+    assert_eq!(fields["record"]["offset"], 86);
+    assert_eq!(fields["total"], 2);
+    assert_eq!(fields["asset"]["record_count"], 4);
+    let out = cli(root, &["snes-extract", id, key, "--output", "out"]);
+    assert_eq!(out["assets"], 1);
+    assert_eq!(
+        fs::read(root.join(format!("out/raw/{key}.bin"))).unwrap(),
+        [2, 4, 6]
+    );
+    let index: Value =
+        serde_json::from_slice(&fs::read(root.join(format!("out/tables/{key}.json"))).unwrap())
+            .unwrap();
+    assert_eq!(index["records"][2]["offset"], 66);
+    assert_eq!(index["records"][2]["raw_offset"], 2);
+    assert_eq!(index["count"], 3);
+    let invalid = r#"[{"kind":"asset","key":"bad","address":"8040","length":8,"format":"records","params":{"width":3}}]"#;
+    for args in [
+        vec!["snes-asset", id, key, "--record", "3"],
+        vec!["snes-refine", id, "--edits", invalid],
+    ] {
+        assert!(
+            !Command::new(env!("CARGO_BIN_EXE_zword"))
+                .current_dir(root)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+}
+
+#[test]
+fn snes_sparse_layout_needs_review_and_transfer_gaps_stay_separate() {
+    let tmp = Scratch::new("snes-stride");
+    let root = &tmp.0;
+    let rom = snes(&[
+        0xbd, 0x40, 0x80, 0xbd, 0x4a, 0x80, 0xbd, 0x54, 0x80, 0xbd, 0x5e, 0x80, 0x60,
+    ]);
+    fs::write(root.join("rom"), rom).unwrap();
+    let v = cli(root, &["snes-analyze", "rom"]);
+    let events:Vec<_>=[(0,0),(1,1),(2,4)].into_iter().map(|(i,t)|serde_json::json!({"processor":"65c816","pc":32768,"offset":128+i,"length":1,"target":t,"access":"transfer","space":"cgram"})).collect();
+    let evidence =
+        serde_json::json!({"version":2,"binary_id":v["parent_binary_id"],"events":events});
+    fs::write(root.join("capture"), evidence.to_string()).unwrap();
+    let v = cli(root, &["snes-analyze", "rom", "--capture", "capture"]);
+    let id = v["binary_id"].as_str().unwrap();
+    let observed = cli(root, &["snes-assets", id, "--evidence", "observed"]);
+    assert_eq!(observed["total"], 2);
+    assert_eq!(observed["assets"][0]["length"], 2);
+    let rows = cli(root, &["snes-assets", id, "--kind", "records"]);
+    assert_eq!(rows["assets"][0]["evidence"], "candidate", "{rows}");
+    assert_eq!(rows["assets"][0]["length"], 30);
+    let key = rows["assets"][0]["key"].as_str().unwrap();
+    cli(root, &["snes-extract", id, "--output", "out"]);
+    assert!(!root.join(format!("out/raw/{key}.bin")).exists());
+    let edits = serde_json::json!([{"kind":"reject","key":"skip","asset":key},
+        {"kind":"asset","address":"8040","length":40,"key":"confirmed","format":"records","params":{"width":10}}]);
+    cli(root, &["snes-refine", id, "--edits", &edits.to_string()]);
+    let rows = cli(root, &["snes-assets", id, "--kind", "records"]);
+    assert_eq!(rows["total"], 1);
+    assert_eq!(rows["assets"][0]["record_count"], 4);
+    assert_eq!(rows["assets"][0]["evidence"], "reviewed");
+}
+
+#[test]
+fn snes_wram_upload_correlates_only_exact_output_ranges() {
+    let tmp = Scratch::new("snes-wram-upload");
+    let root = &tmp.0;
+    let mut code = vec![];
+    for (reg, value) in [1, 0x18, 0, 0x20, 0x7e, 32, 0].into_iter().enumerate() {
+        code.extend([0xa9, value, 0x8d, reg as u8, 0x43]);
+    }
+    code.extend([0xa9, 1, 0x8d, 0x0b, 0x42, 0x60]);
+    fs::write(root.join("cart"), snes(&code)).unwrap();
+    let v = cli(root, &["snes-analyze", "cart"]);
+    let capture = serde_json::json!({"version":2,"binary_id":v["parent_binary_id"],"streams":[
+        {"offset":64,"output_wram":8192,"decoded_length":32},
+        {"offset":128,"output_wram":8192,"decoded_length":31}]});
+    fs::write(root.join("capture"), capture.to_string()).unwrap();
+    let v = cli(root, &["snes-analyze", "cart", "--capture", "capture"]);
+    let rows = cli(
+        root,
+        &[
+            "snes-assets",
+            v["binary_id"].as_str().unwrap(),
+            "--evidence",
+            "candidate",
+        ],
+    );
+    let markers = rows["assets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["length"].is_null())
+        .collect::<Vec<_>>();
+    assert_eq!(markers.len(), 2);
+    assert_eq!(markers[0]["source"]["possible_upload"]["port"], 0x2118);
+    assert!(markers[1]["source"].get("possible_upload").is_none());
 }

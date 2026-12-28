@@ -99,7 +99,7 @@ zword read-native-bytes <binary-id> 0xADDRESS [--store DIR] [--length N] [--allo
 zword instructions-at <binary-id> 0xADDRESS [--store DIR] [--count N] [--snes-mode MODE]
 zword snes-analyze <file-or-binary-id> [--trace states.tsv] [--capture evidence.json] [--store DIR]
 zword snes-assets <binary-id> [--evidence candidate] [--address HEX] [--offset N] [--limit N] [--store DIR]
-zword snes-asset <binary-id> <key> [--offset N] [--limit N] [--store DIR]
+zword snes-asset <binary-id> <key> [--records | --record N] [--offset N] [--limit N] [--revision N] [--store DIR]
 zword snes-extract <binary-id> [key] --output DIR [--include-candidates] [--store DIR]
 zword snes-candidates <binary-id> [--offset N] [--limit N] [--store DIR]
 zword snes-refine <view-id> --edits JSON [--expected-revision N] [--store DIR]
@@ -240,7 +240,9 @@ Pass `--snes-style instruction` for one statement per instruction. For
 of `emulation`, `m8x8`, `m8x16`, `m16x8` or `m16x16`. This choice applies
 only to that decompilation. Use `snes-export` to write a WLA-DX project
 to a new directory. Use `snes-assets` to review speculative ranges and
-`snes-extract` for a separate gallery. A stream start with no known
+`snes-extract` for a separate gallery. For fixed-width tables, use
+`snes-asset --records` to page through rows and `--record N` for
+references to a zero-based row. A stream start with no known
 stored length stays out of the gallery.
 
 A Game Boy Advance ROM opens directly with `inspect`, `decompile` and the sweep

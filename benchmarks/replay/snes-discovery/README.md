@@ -41,7 +41,13 @@ and takes routines up to 4,096 code bytes so each fits the instruction
 budget. It verifies that the pinned first page has source spans and
 tokens, checks that the effect counts add up, and prints aggregate
 routine, instruction, block and structure counts. These counts describe
-the sample and do not establish semantic correctness.
+the sample and do not establish semantic correctness. The replay also
+counts ambiguous widths in saved diagnostics, including gaps after a
+status pull. It summarizes up to 256 candidates per view by reason and
+reports how many were omitted. Native status pull counts cover the main
+CPU views. A known successor requires both widths at the following
+instruction in the same bank. The replay prints total wall time per CLI
+command, including startup and store access.
 
 ## Optional reference comparison
 
@@ -84,7 +90,11 @@ only.
 With `--reference`, the optional `corpus/analysis/asset-inventory.tsv`
 and `asset-rom-coverage.tsv` supply known extents and data ranges for
 the trace view. A range inside known data can be a small part of a
-larger asset. Exact extents count distinct matching pairs of start offset and length.
+larger asset. Exact extents count distinct matching pairs of start offset
+and length. The replay checks each exported record index against the raw
+table, including input file offsets. It reports parent table matches as a
+subset of exact extents and compares distinct row extents separately.
+Speculative tables only contribute to the candidate count.
 The replay compares stream offsets in `decompress.tsv`
 and looks for matching sequences in `proof-vram.bin`, `proof-oam.bin`
 and `proof-cgram.bin` when present. It tests ranges of at least 16 bytes

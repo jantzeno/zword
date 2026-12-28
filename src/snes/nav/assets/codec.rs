@@ -395,6 +395,13 @@ pub(super) fn decode(idx: &Index, c: &Catalog, a: &Asset) -> Result<Preview> {
                     .collect::<Vec<_>>()
             ))?;
         }
+        "records" => {
+            let count = a.record_count.unwrap();
+            out.metadata["record_count"] = json!(count);
+            let mut index = json!({"width":p.width,"count":count});
+            index["records"] = Value::Array((0..count).map(|i| idx.record(a, i)).collect());
+            out.json(index)?;
+        }
         "pointers" | "script" | "table" => {
             let width = p.width.unwrap_or(if a.kind == "table" { 1 } else { 2 });
             ensure!(

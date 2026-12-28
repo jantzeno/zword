@@ -1065,16 +1065,22 @@ fn indexed(cart: &Cartridge, site: u32, op: Op, s: State, f: &Facts) -> Option<R
     let Value::Range { count, stride } = index else {
         return None;
     };
-    if usize::from(stride) != width || count < 2 {
+    let stride = usize::from(stride);
+    if stride < width || count < 2 || stride > width && count < 3 {
         return None;
     }
-    let length = usize::from(count) * width;
+    // A strided field establishes only the bytes up to its last read.
+    let length = usize::from(count - 1) * stride + width;
     Some(Range {
         site,
         offset: mapped(cart, f, base, length)?,
         length,
-        width,
-        kind: "table",
+        width: stride,
+        kind: if width == stride {
+            "table"
+        } else {
+            "record_field"
+        },
         target: None,
         sa1: f.sa1,
     })

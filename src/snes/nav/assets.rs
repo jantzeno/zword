@@ -1,6 +1,7 @@
 //! Logical assets may overlap. Physical coverage counts each byte once.
 mod codec;
 mod export;
+mod records;
 use super::{Index, architecture, endpoints};
 
 use anyhow::{Context, Result, ensure};
@@ -23,7 +24,7 @@ pub(crate) struct Params {
     bank: Option<u8>,
 }
 impl Params {
-    pub(crate) fn check(&self, kind: &str) -> Result<()> {
+    pub(crate) fn check(&self, kind: &str, length: usize) -> Result<()> {
         ensure!(
             matches!(
                 kind,
@@ -40,6 +41,7 @@ impl Params {
                     | "text"
                     | "pointers"
                     | "table"
+                    | "records"
                     | "level"
                     | "script"
             ),
@@ -55,6 +57,15 @@ impl Params {
                 ),
             "invalid asset parameters"
         );
+        if kind == "records" {
+            let width = self.width.context("records require a byte width")?;
+            ensure!(
+                self.compression.is_none()
+                    && length.is_multiple_of(width)
+                    && (1..=65536).contains(&(length / width)),
+                "records require 1 to 65536 complete uncompressed rows"
+            );
+        }
         for name in [&self.palette, &self.tiles].into_iter().flatten() {
             validate_key(name)?;
         }
@@ -82,6 +93,8 @@ struct Asset {
     evidence: &'static str,
     source: Value,
     params: Params,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    record_count: Option<usize>,
     conflict: bool,
 }
 // A captured stream start has an address but owns no bytes until bounded.
@@ -112,6 +125,7 @@ impl Asset {
             evidence,
             source,
             params: Params::default(),
+            record_count: None,
             conflict: false,
         }
     }
@@ -123,7 +137,14 @@ struct Catalog {
     limited: bool,
 }
 impl Catalog {
-    fn add(&mut self, a: Asset) {
+    fn add(&mut self, mut a: Asset) {
+        if a.kind == "records" {
+            let width = a.params.width.unwrap();
+            a.record_count = Some(a.length / width);
+            if a.evidence != "reviewed" {
+                a.key.push_str(&format!("_{width}"));
+            }
+        }
         if self.assets.len() < LIMIT {
             self.assets.entry(a.key.clone()).or_insert(a);
         } else {
@@ -200,45 +221,74 @@ impl Index {
                 json!({"space":"wram","target":target}),
             ));
         }
-        for e in &cart.capture.events {
-            let mut a = Asset::new(
-                self,
-                e.offset,
-                e.length,
-                "raw",
-                "observed",
-                &e.processor,
-                json!(e),
-            );
-            a.key.push_str(&format!("_{}_{:X}", e.space, e.target));
-            c.add(a);
+        let mut events = cart.capture.events.iter().peekable();
+        while let Some(e) = events.next() {
+            let mut length = e.length;
+            let mut count = 1;
             if let Some(pc) = e.pc {
                 c.refs.entry(e.offset).or_default().insert((pc, "capture"));
             }
-            if e.space == "cgram" && e.length % 2 == 0 && e.target % 2 == 0 {
+            // Merge only contiguous mappings. This does not imply one DMA operation.
+            while e.access == "transfer"
+                && let Some(next) = events.next_if(|x| {
+                    x.processor == e.processor
+                        && x.pc == e.pc
+                        && x.access == e.access
+                        && x.space == e.space
+                        && x.offset == e.offset + length
+                        && x.target == e.target + length
+                        && e.offset % cart.bank_size() + length + x.length <= cart.bank_size()
+                })
+            {
+                if let Some(pc) = next.pc {
+                    c.refs
+                        .entry(next.offset)
+                        .or_default()
+                        .insert((pc, "capture"));
+                }
+                length += next.length;
+                count += 1;
+            }
+            let mut source = json!(e);
+            source["length"] = json!(length);
+            source["events"] = json!(count);
+            let mut a = Asset::new(
+                self,
+                e.offset,
+                length,
+                "raw",
+                "observed",
+                &e.processor,
+                source.clone(),
+            );
+            a.key.push_str(&format!("_{}_{:X}", e.space, e.target));
+            c.add(a);
+            if e.space == "cgram" && length % 2 == 0 && e.target % 2 == 0 {
                 c.add(Asset::new(
                     self,
                     e.offset,
-                    e.length,
+                    length,
                     "palette",
                     "inferred",
                     &e.processor,
-                    json!(e),
+                    source,
                 ));
-            }
-            if e.space == "oam" && e.length == 544 {
+            } else if e.space == "oam" && length == 544 {
                 c.add(Asset::new(
                     self,
                     e.offset,
-                    e.length,
+                    length,
                     "oam",
                     "inferred",
                     &e.processor,
-                    json!(e),
+                    source,
                 ));
             }
         }
         for r in &self.code.ranges {
+            if r.kind == "record_field" {
+                continue;
+            }
             let proc = architecture(cart, false, r.sa1);
             let table = matches!(r.kind, "table" | "pointers");
             let mut a = Asset::new(
@@ -260,12 +310,31 @@ impl Index {
             c.add(a);
         }
         let mut scan_budget = 4 * 1024 * 1024;
+        let mut uploads = BTreeMap::new();
+        for t in &self.code.transfers {
+            if !t.reverse
+                && t.step == 1
+                && (0x7e0000..0x800000).contains(&t.source)
+                && let Some(n) = t.count
+                && (t.source as usize & 65535) + n <= 65536
+            {
+                uploads
+                    .entry(((t.source - 0x7e0000) as usize, n))
+                    .or_insert(t);
+            }
+        }
         for stream in &cart.capture.streams {
             let p = stream.offset;
             if let Some(pc) = stream.pc {
                 c.refs.entry(p).or_default().insert((pc, "decompression"));
             }
             let n = stream.length.unwrap_or(0);
+            let mut source = json!(stream);
+            if let Some(key) = stream.output_wram.zip(stream.decoded_length)
+                && let Some(t) = uploads.get(&key)
+            {
+                source["possible_upload"] = json!(t);
+            }
             let mut a = Asset::new(
                 self,
                 p,
@@ -273,7 +342,7 @@ impl Index {
                 "raw",
                 if n == 0 { "candidate" } else { "observed" },
                 cpu,
-                json!(stream),
+                source.clone(),
             );
             a.key.push_str("_stream");
             c.add(a);
@@ -304,7 +373,7 @@ impl Index {
                         continue;
                     }
                     let mut a =
-                        Asset::new(self, p, consumed, "raw", "candidate", cpu, json!(stream));
+                        Asset::new(self, p, consumed, "raw", "candidate", cpu, source.clone());
                     a.key.push_str(&format!("_{format}"));
                     a.params.compression = Some(format.into());
                     c.add(a);
@@ -389,8 +458,8 @@ impl Index {
                 }
             }
         }
-        // A proven byte/word read says nothing about the array's full length.
         let mut reads = BTreeSet::new();
+        let mut spans = BTreeMap::new();
         for e in self.code.edges.iter().filter(|e| e.kind == "data") {
             let Some((p, q)) = endpoints(cart, e) else {
                 continue;
@@ -422,17 +491,13 @@ impl Index {
             {
                 let proc = architecture(cart, false, cells[p].sa1);
                 reads.insert(q);
-                c.add(Asset::new(
-                    self,
-                    q,
-                    n,
-                    "raw",
-                    "inferred",
-                    proc,
-                    json!("operand_read"),
-                ));
+                spans
+                    .entry((proc, n, q))
+                    .and_modify(|site| *site = None)
+                    .or_insert(Some(e.source));
             }
         }
+        let mut bases = BTreeSet::new();
         for (&p, f) in &self.code.inputs {
             if cart.spc.is_some() || cells[p].gsu.is_some() || !cells[p].is_start() {
                 continue;
@@ -447,12 +512,19 @@ impl Index {
                 _ => None,
             };
             if let Some(q) = base.and_then(|x| cart.offset(x)) {
+                if matches!(
+                    op.name,
+                    "lda" | "ldx" | "ldy" | "adc" | "and" | "ora" | "eor" | "sbc" | "cmp" | "bit"
+                ) {
+                    bases.insert((architecture(cart, false, cells[p].sa1), q));
+                }
                 c.refs
                     .entry(q)
                     .or_default()
                     .insert((cart.canonical(p), "indexed_base"));
             }
         }
+        self.record_tables(&mut c, spans, bases);
         let mut i = 0;
         while i < rom.len() {
             let cell = cells[i];
@@ -644,8 +716,21 @@ impl Index {
         Ok(out)
     }
     pub fn asset(&self, key: &str, offset: usize, limit: usize) -> Result<Value> {
+        self.asset_page(key, offset, limit, false, None)
+    }
+    pub fn asset_page(
+        &self,
+        key: &str,
+        offset: usize,
+        limit: usize,
+        records: bool,
+        record: Option<usize>,
+    ) -> Result<Value> {
         let c = self.catalog();
         let a = c.assets.get(key).context("unknown asset key")?;
+        if records || record.is_some() {
+            return self.record_page(&c, a, offset, limit, records, record);
+        }
         let mut out = self.page(
             "references",
             offset,

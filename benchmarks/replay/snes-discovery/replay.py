@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 import wave
 from tempfile import TemporaryDirectory
 
@@ -227,12 +228,26 @@ def audit_assets(project, assets, payload, metrics):
             metrics['snapshot_range_matches'] += any(payload[p:p+n] in image for image in proof)
         metrics['reference_checked'] += 1
         metrics['reference_data_ranges'] += all(mapped[p:p+n])
-    metrics['reference_exact_extents'] += len(known.intersection((a['offset'], a['length']) for a in assets))
+    extents = {(a['offset'], a['length']) for a in assets}
+    parents = [a for a in assets if a['kind'] == 'records']
+    records = {(a['offset'] + i * a['params']['width'], a['params']['width'])
+               for a in parents for i in range(a['record_count'])}
+    metrics['reference_exact_extents'] += len(known & extents)
+    metrics['reference_parent_matches'] += len(known.intersection(
+        (a['offset'], a['length']) for a in parents))
+    metrics['reference_records_checked'] += len(records)
+    metrics['reference_record_matches'] += len(known & records)
 
 
 def replay(cli, root, tmp, ref, save_trace, snapshots, pseudocode, assets, save_capture=None):
+    elapsed = Counter()
+    discovery = Counter()
+    reasons = Counter()
+
     def run(*args):
+        start = time.perf_counter()
         out = subprocess.run([cli, *args], cwd=tmp, capture_output=True, text=True)
+        elapsed[args[0]] += time.perf_counter() - start
         require(out.returncode == 0, f'{args[0]} failed')
         return json.loads(out.stdout)
 
@@ -267,6 +282,21 @@ def replay(cli, root, tmp, ref, save_trace, snapshots, pseudocode, assets, save_
                 start = a['offset']
                 end = start + a['length']
                 require(0 <= start < end <= len(payload), 'bad asset extent')
+                if a['kind'] == 'records':
+                    index = json.loads((out / a['files']['json']).read_bytes())
+                    width = a['params']['width']
+                    count = a['record_count']
+                    require(index['count'] == len(index['records']) == count
+                            and index['width'] == width and width * count == a['length'],
+                            'record layout differs')
+                    for i, row in enumerate(index['records']):
+                        require(row['index'] == i and row['length'] == width
+                                and row['raw_offset'] == i * width
+                                and row['offset'] == start + i * width
+                                and row['file_offset'] == a['file_offset'] + i * width,
+                                'record index differs')
+                    data['record_tables'] += 1
+                    data['records'] += count
                 for ext, file in a['files'].items():
                     path = out / file
                     require(path.resolve().is_relative_to(out) and path.is_file(),
@@ -286,15 +316,23 @@ def replay(cli, root, tmp, ref, save_trace, snapshots, pseudocode, assets, save_
                     for k in ('tiles', 'palette'))
             if check_reference:
                 audit_assets(ref[1], rows, payload, data)
+                candidates = run('snes-assets', view, '--evidence', 'candidate',
+                                 '--kind', 'records', '--limit', '1')
+                data['reference_candidate_tables'] += candidates['total']
 
 
     def sample(saved):
         if not pseudocode:
             return
+        for name in ('instructions', 'native_status_pulls', 'known_widths_after_pull'):
+            discovery[name] += saved['coverage'].get(name, 0)
         for key in ('binary_id', 'superfx_binary_id', 'sa1_binary_id'):
             view = saved.get(key)
             if not view:
                 continue
+            candidates = run('snes-candidates', view, '--limit', '256')
+            reasons.update(c['reason'] for c in candidates['candidates'])
+            discovery['candidates_omitted'] += candidates['total'] - len(candidates['candidates'])
             page = run('functions', view, '--limit', '32')
             routines = [r for r in page['functions'] if r['code_bytes'] <= 4096]
             for row in routines[:pseudocode]:
@@ -310,6 +348,18 @@ def replay(cli, root, tmp, ref, save_trace, snapshots, pseudocode, assets, save_
                     'inconsistent effect counts')
                 require(all(line.get('source') and line.get('tokens')
                             for line in saved_page['lines']), 'missing instruction evidence')
+                if counts['rendered_opaque']:
+                    cursor = 0
+                    while cursor is not None:
+                        diagnostics = run('read-decompilation-diagnostics', view, pc,
+                                          pin['artifact_id'], '--offset', str(cursor))
+                        for gap in diagnostics['unknowns']:
+                            reason = gap['reason']
+                            if 'ambiguous register width' in reason:
+                                metrics['width_gaps'] += 1
+                                if 'unknown status byte after PLP' in reason:
+                                    metrics['width_gaps_after_pull'] += 1
+                        cursor = diagnostics['next_offset']
                 metrics[row['architecture'] + '_routines'] += 1
                 metrics.update({key: counts[key] for key in (
                     'rendered_exact', 'rendered_partial', 'rendered_opaque',
@@ -386,7 +436,8 @@ def replay(cli, root, tmp, ref, save_trace, snapshots, pseudocode, assets, save_
         require(observed <= traced.keys(), 'missing observed instructions')
         for mode, starts in [('static', static), ('traced', traced)]:
             correct = sum(expected.get(pos) == size for pos, size in starts.items())
-            print(f'{mode} precision {correct / len(starts):.2%}, recall {correct / len(expected):.2%}')
+            print(f'{mode} precision {correct / len(starts):.2%}, recall {correct / len(expected):.2%}, '
+                  f'{correct} of {len(expected)} starts')
             require(correct == len(starts), f'{mode} boundaries differ from listing')
         if capture and any(capture[k] for k in ('events', 'states', 'streams')):
             source = tmp / 'capture.json'
@@ -449,7 +500,10 @@ def replay(cli, root, tmp, ref, save_trace, snapshots, pseudocode, assets, save_
         print('assets', json.dumps(data, sort_keys=True))
     if pseudocode:
         require(metrics, 'no eligible pseudocode samples')
+        print('discovery', json.dumps(discovery, sort_keys=True))
+        print('candidate reasons', json.dumps(reasons, sort_keys=True))
         print('pseudocode', json.dumps(metrics, sort_keys=True))
+    print('CLI seconds', json.dumps({k: round(v, 2) for k, v in elapsed.items()}, sort_keys=True))
 
 
 if __name__ == '__main__':

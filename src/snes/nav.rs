@@ -324,6 +324,30 @@ impl Index {
             "observed_starts":observed,"inferred_starts":instructions-observed,
             "code_bytes":bytes,"rom_bytes":self.cart.rom_bytes,
             "unresolved_transfers":self.code.edges.iter().filter(|e|e.kind=="candidate" && self.source_visible(e)).count()});
+        if !self.gsu && self.cart.spc.is_none() {
+            let mut pulls = 0;
+            let mut known = 0;
+            for (&p, input) in &self.code.inputs {
+                if input.state.e == Some(false)
+                    && self.visible(p)
+                    && self.rom.get(p) == Some(&0x28)
+                    && self.code.cells[p].is_start()
+                {
+                    pulls += 1;
+                    if (p + 1) % self.cart.bank_size() != 0
+                        && let Some(next) = self.code.inputs.get(&(p + 1))
+                        && self.visible(p + 1)
+                        && !next.status_lost
+                        && next.state.m.is_some()
+                        && next.state.x.is_some()
+                    {
+                        known += 1;
+                    }
+                }
+            }
+            answer["coverage"]["native_status_pulls"] = json!(pulls);
+            answer["coverage"]["known_widths_after_pull"] = json!(known);
+        }
         answer
     }
 
@@ -336,13 +360,19 @@ impl Index {
     ) -> Result<Value> {
         ensure!((1..=256).contains(&limit), "page limit must be 1 to 256");
         let mut out = self.base();
+        let (lower, upper) = items.size_hint();
         let mut total = 0;
         let mut rows = Vec::new();
-        for item in items {
-            if total >= offset && rows.len() < limit {
-                rows.push(item);
+        if upper == Some(lower) {
+            total = lower;
+            rows.extend(items.skip(offset).take(limit));
+        } else {
+            for item in items {
+                if total >= offset && rows.len() < limit {
+                    rows.push(item);
+                }
+                total += 1;
             }
-            total += 1;
         }
         ensure!(offset <= total, "offset exceeds total {total}");
         out["offset"] = json!(offset);

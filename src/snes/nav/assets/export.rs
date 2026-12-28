@@ -32,6 +32,12 @@ fn card(a: &Asset, item: &Value) -> String {
         r#"<article id="{key}" data-kind="{}" data-evidence="{}"><h2>{key}</h2><small>{} · {} · {} bytes · {} · {}</small>"#,
         a.kind, a.evidence, a.address, a.processor, a.length, a.evidence, a.kind
     );
+    if let Some(count) = a.record_count {
+        html.push_str(&format!(
+            "<p>{count} records of {} bytes</p>",
+            a.params.width.unwrap()
+        ));
+    }
     if let Some(port) = a.source.get("port").and_then(Value::as_u64) {
         let name =
             crate::snes::hardware::name(port as u32).unwrap_or_else(|| format!("0x{port:04X}"));

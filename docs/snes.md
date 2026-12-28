@@ -230,6 +230,9 @@ zword snes-data "$view" --offset 0 --limit 20
 zword snes-assets "$view" --evidence candidate
 zword snes-assets "$view" --kind palette --address 0x008120
 zword snes-asset "$view" "$key"
+zword snes-assets "$view" --kind records
+zword snes-asset "$view" "$table" --records --offset 0 --limit 20
+zword snes-asset "$view" "$table" --record 2
 zword xrefs "$view" "$key"
 zword snes-extract "$view" --output gallery
 zword snes-extract "$view" "$key" --revision 1 --output selected
@@ -269,6 +272,37 @@ from RAM does not establish a ROM source. In SPC snapshots, an immediate
 DSP register selection and sample-number write can suggest additional
 samples in the snapshot directory. These remain candidates.
 
+### Fixed-width records
+
+A run of three or more adjacent reads of the same width can form a
+single inferred table. If the same instruction reads the first field
+at a regular interval across at least three complete rows, the interval
+can establish a wider record. A bounded strided index can also establish a
+table when the fields read in one routine cover a complete row. Neither
+case proves the meaning of the fields. Four or more equally spaced
+indexed bases by themselves suggest a candidate. The final base bounds
+the preceding row and supplies no length of its own. These groups stay
+within one bank and stop at code, reserved ranges and the header.
+
+Use the table key for `$table`. The default detail page lists references
+to the whole table. `--records` lists zero-based rows and reference counts.
+`--record N` pages the references inside row N. MCP `snes_asset` accepts
+`records: true` or `record: N` with the same `offset` and `limit` fields.
+A reference to an indexed base alone does not prove every row was read.
+
+Extraction writes one raw file and a JSON index under `tables/`. Each
+row includes its address, length, payload `offset`, input `file_offset`
+and `raw_offset` within the extracted file. A reviewed layout can replace
+a suggestion by rejecting the old key and adding an asset in one batch.
+
+```sh
+zword snes-refine "$view" --edits '[
+  {"kind":"reject","key":"dismiss","asset":"<suggested key>"},
+  {"kind":"asset","key":"rows","address":"8400","length":120,
+   "format":"records","params":{"width":10}}
+]'
+```
+
 ### Optional capture
 
 Supply `snes-analyze input.sfc --capture evidence.json` or pass the imported
@@ -294,7 +328,11 @@ bytes at payload `offset` and a byte offset `target` in `rom`, `wram`, `vram`,
 in the input. Use `read`, `write`, `transfer` or `snapshot`. The last requires
 `bytes`. Any supplied bytes must match the source exactly. Only report
 mappings established by the capture. Split noncontiguous transfers into
-separate records. The limit is 8 MiB and 16,384 records across all arrays.
+separate records. The catalog groups consecutive transfer events when
+both offsets advance together within a source bank and the processor,
+PC and destination space agree. It retains each reference and reports
+the event count. Grouping does not imply a single hardware transfer.
+The limit is 8 MiB and 16,384 records across all arrays.
 
 Version 2 also accepts main CPU instruction samples and compressed stream
 observations for cartridge inputs. Supply any combination of `events`,
@@ -336,7 +374,10 @@ as a byte offset in WRAM. An unknown stored length appears as
 `length: null` in `snes-assets`. The marker owns no bytes and cannot be
 extracted. Bounded probes for `lc_lz2` and `byte_rle` begin only at
 reported starts. Matches appear as separate candidates and must agree
-with any supplied lengths. Review them before using the decoded bytes.
+with any supplied lengths. If a forward DMA reads the exact reported
+WRAM output range, `source.possible_upload` shows a matching transfer.
+The address match cannot establish timing, codec or stored length.
+Review candidates before using the decoded bytes.
 
 ### Review formats and dependencies
 
@@ -369,6 +410,7 @@ A reviewed definition survives a candidate rejection. Use the existing
 | `oam` | Complete 544-byte OAM image. JSON components and optional base-tile sheet in object order with a 4 bpp `tiles` key. |
 | `brr`, `directory` | BRR blocks to mono WAV with optional byte `loop_offset` and preview `rate` (default 32000 Hz), or pairs of ARAM start and loop pointers to JSON. |
 | `text` | Printable UTF-8 with optional trailing NUL to TXT. |
+| `records` | Set `width` in bytes (1–4096). The stored range must contain 1–65,536 complete, uncompressed rows. Raw table and JSON index. |
 | `table`, `pointers`, `script` | Little-endian rows to JSON and CSV. Set `width` in bytes (1–4 for numbers, 2 or 3 for addresses). Optional `bank` for short addresses. Script listings cover pointer directories only. |
 
 For a known compressed range set `params.compression` to `lc_lz2` or

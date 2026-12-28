@@ -539,6 +539,32 @@ fn snes_ppu_destination_and_mode_patterns() {
 }
 
 #[test]
+fn snes_tilemap_requires_the_entire_upload_to_fit() {
+    for (high, expected) in [(0x23, Some("tilemap")), (0x24, None)] {
+        let mut b = vec![];
+        for (reg, value) in [
+            (0x2105u16, 1),
+            (0x2107, 0x20),
+            (0x2115, 128),
+            (0x2116, 0),
+            (0x2117, high),
+            (0x4300, 1),
+            (0x4301, 24),
+            (0x4302, 0),
+            (0x4303, 0x81),
+            (0x4304, 0),
+            (0x4305, 32),
+            (0x4306, 0),
+            (0x420b, 1),
+        ] {
+            b.extend([0xa9, value, 0x8d, reg as u8, (reg >> 8) as u8]);
+        }
+        b.push(0x60);
+        assert_eq!(walk(&b).transfers.first().unwrap().format, expected);
+    }
+}
+
+#[test]
 fn snes_sa1_dma_count_and_source_must_be_known() {
     let mut bytes = rom(1);
     bytes[0x7fd5] = 0x23;

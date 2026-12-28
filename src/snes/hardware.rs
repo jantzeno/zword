@@ -200,7 +200,8 @@ pub(super) fn track(
                         let reverse = control & 128 != 0;
                         let hdma = reg == 0x420c;
                         let (ports, unit) = pattern(control & 7);
-                        let (destination, format) = destination(f, dst, control & 7);
+                        let (destination, format) =
+                            destination(f, dst, control & 7, count.filter(|_| !hdma && !reverse));
                         let copied_from = count
                             .filter(|&n| n > 0 && control & 0x18 == 0)
                             .and_then(|n| f.copied(src, n));
@@ -309,7 +310,12 @@ fn invalidate_port(f: &mut Facts, port: u16) {
     }
 }
 
-fn destination(f: &Facts, port: u32, mode: u8) -> (Option<usize>, Option<&'static str>) {
+fn destination(
+    f: &Facts,
+    port: u32,
+    mode: u8,
+    count: Option<usize>,
+) -> (Option<usize>, Option<&'static str>) {
     let get = |r| f.io.get(&r).copied();
     if port == 0x2122 {
         return (get(0x2121).map(|a| 2 * usize::from(a)), None);
@@ -355,7 +361,11 @@ fn destination(f: &Facts, port: u32, mode: u8) -> (Option<usize>, Option<&'stati
                 if bits == 0 {
                     continue;
                 }
-                if get(0x2107 + i as u16).is_some_and(|b| usize::from(b & 0x7c) * 512 == start) {
+                if get(0x2107 + i as u16).is_some_and(|b| {
+                    let base = usize::from(b & 0x7c) * 512;
+                    let size = 2048 << (b & 3).count_ones();
+                    base <= start && count.is_some_and(|n| start + n <= (base + size).min(65536))
+                }) {
                     kinds.insert("tilemap");
                 }
                 if get(0x210b + i as u16 / 2)

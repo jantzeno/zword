@@ -1599,10 +1599,16 @@ enum Command {
         #[arg(long, default_value = ".zword")]
         store: PathBuf,
     },
-    /// Read a SNES asset and page through its references.
+    /// Read a SNES asset and page through its records or references.
     SnesAsset {
         binary_id: String,
         key: String,
+        /// List the records in a fixed-width table.
+        #[arg(long, conflicts_with = "record")]
+        records: bool,
+        /// Show references inside one zero-based record.
+        #[arg(long)]
+        record: Option<usize>,
         #[arg(long, default_value_t = 0)]
         offset: usize,
         #[arg(long, default_value_t = 50)]
@@ -4701,6 +4707,8 @@ fn run(command: Command) -> Result<()> {
         Command::SnesAsset {
             binary_id,
             key,
+            records,
+            record,
             revision,
             offset,
             limit,
@@ -4709,7 +4717,7 @@ fn run(command: Command) -> Result<()> {
             println!(
                 "{}",
                 zword::snes::nav::Index::for_assets(&store, &binary_id, revision)?
-                    .asset(&key, offset, limit)?
+                    .asset_page(&key, offset, limit, records, record)?
             );
         }
         Command::SnesExtract {
