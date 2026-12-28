@@ -261,31 +261,47 @@ pub(super) fn discover(cart: &Cartridge, ram: &[u8]) -> Result<Discovery> {
         }
     }
     cells[cart.reset as usize].label = true;
-    let mut low = false;
+    let mut page = None;
+    let mut inputs = std::collections::BTreeMap::new();
     for (p, c) in cells.iter().enumerate() {
         if c.size == Cell::OPERAND {
             continue;
         }
         if !c.is_start() {
-            low = false;
+            page = None;
             continue;
         }
         if c.label {
-            low = p == usize::from(cart.reset)
-                && cart.spc.as_ref().is_some_and(|r| r.psw & 0x20 == 0);
+            page = if p == usize::from(cart.reset)
+                && !edges
+                    .iter()
+                    .any(|e| e.target as usize == p && matches!(e.kind, "branch" | "call"))
+            {
+                cart.spc.as_ref().map(|r| u16::from(r.psw & 0x20) << 3)
+            } else {
+                None
+            };
         }
-        if let Some(access) = io(ram, p, low) {
+        if let Some(access) = io(ram, p, page == Some(0)) {
             edges.insert(access);
         }
-        low = match ram[p] {
-            0x20 => true,
-            0x40 | 0x8e | 0x3f | 0x4f | 0x1f | 0x2f | 0x5f | 0x6f | 0x7f => false,
-            n if n & 15 == 1 => false,
-            _ => low,
+        inputs.insert(
+            p,
+            super::discovery::Inputs {
+                dp: page,
+                ..Default::default()
+            },
+        );
+        page = match ram[p] {
+            0x20 => Some(0),
+            0x40 => Some(256),
+            0x8e | 0x3f | 0x4f | 0x1f | 0x2f | 0x5f | 0x6f | 0x7f | 0x0f => None,
+            n if n & 15 == 1 => None,
+            _ => page,
         };
     }
     let mut code = Discovery {
-        inputs: Default::default(),
+        inputs,
         cells,
         edges,
         limited: false,

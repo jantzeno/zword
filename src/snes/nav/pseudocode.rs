@@ -23,7 +23,7 @@ mod effects;
 mod render;
 mod special;
 
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 const MAX_INSNS: usize = 4096;
 
 #[derive(Clone, Copy, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -52,8 +52,16 @@ pub(crate) struct Snapshot {
     sites: BTreeMap<u64, Site>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Summary {
+    inputs: Vec<String>,
+    writes: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Site {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    summary: Option<Summary>,
     input: Inputs,
     fx: Option<gsu::Mode>,
     name: String,
@@ -80,6 +88,87 @@ impl Site {
 }
 
 impl Index {
+    // Only summarize straight-line leaves ending in the matching return.
+    // The call frame itself is a memory write even for register-only leaves.
+    fn leaf(&self, mut p: usize, caller: u8) -> Option<Summary> {
+        use ssa::Variable;
+        let spc = self.cart.spc.is_some();
+        let ret = if spc {
+            0x6f
+        } else {
+            match caller {
+                0x20 => 0x60,
+                0x22 => 0x6b,
+                _ => return None,
+            }
+        };
+        let mut inputs = BTreeSet::new();
+        let mut writes = BTreeSet::new();
+        for _ in 0..32 {
+            let cell = self.code.cells.get(p)?;
+            if !cell.is_start() || cell.issue.is_some() || cell.gsu.is_some() {
+                return None;
+            }
+            let b = self.rom.get(p..p + usize::from(cell.size))?;
+            if b[0] == ret {
+                let names = |set: BTreeSet<Variable>| {
+                    set.into_iter()
+                        .filter_map(|v| match v {
+                            Variable::Register { root } => Some(root),
+                            Variable::Memory => Some("memory".into()),
+                            _ => None,
+                        })
+                        .collect()
+                };
+                return Some(Summary {
+                    inputs: names(inputs),
+                    writes: names(writes),
+                });
+            }
+            let site = Site {
+                input: *self.code.inputs.get(&p)?,
+                ..Default::default()
+            };
+            let rec = InstructionRecord {
+                address: self.cart.canonical(p).into(),
+                size: b.len() as u32,
+                bytes: RecordBytes::new(b),
+                text: String::new(),
+                flow: "next".into(),
+                successors: Successors::new(),
+                thumb_it: None,
+                jump_table: None,
+                go_call: None,
+                pe_import: None,
+                xbe_kernel_import: None,
+            };
+            let op = if spc {
+                special::spc(&rec, &site)
+            } else {
+                effects::cpu(&rec, &site)
+            }
+            .ok()?;
+            if op.ir.status != LiftStatus::Exact
+                || op.statement.stack
+                || op.statement.condition.is_some()
+            {
+                return None;
+            }
+            let mut changed = vec![];
+            for effect in op.ir.effects {
+                if !matches!(effect, ir::Effect::Write { .. }) {
+                    return None;
+                }
+                let (reads, w) = ssa::effect_variables(&effect, ir::IR_SCHEMA_VERSION)?;
+                inputs.extend(reads.difference(&writes).cloned());
+                changed.extend(w);
+            }
+            writes.extend(changed);
+            p += b.len();
+        }
+        None
+    }
+
     fn routine(&self, start: usize, style: Style) -> Result<(FunctionGraph, Snapshot)> {
         let pc = |p| u64::from(self.cart.canonical(p));
         let entry = pc(start);
@@ -192,6 +281,9 @@ impl Index {
                     }
                     "call" => {
                         call = true;
+                        if c.gsu.is_none() && site.targets.is_empty() {
+                            site.summary = self.leaf(q, self.rom[p]);
+                        }
                         targets.insert(dest);
                         site.targets.insert(dest, self.name(q));
                         continue;
@@ -456,6 +548,11 @@ pub fn replay(
     let Some(snapshot) = store::snes_snapshot(root, id, graph.entry, pin)? else {
         return Ok(None);
     };
+    if snapshot.profile < VERSION
+        && let Some(saved) = crate::decomp_store::cached_decompilation(root, id, graph.entry, pin)?
+    {
+        return Ok(Some(saved));
+    }
     Ok(Some(compile(root, id, pin, graph, &snapshot)?))
 }
 
@@ -467,7 +564,7 @@ fn compile(
     s: &Snapshot,
 ) -> Result<SavedDecompilation> {
     ensure!(
-        s.profile == VERSION
+        (2..=VERSION).contains(&s.profile)
             && s.sites.len() == g.instruction_count
             && (1..=MAX_INSNS).contains(&s.sites.len())
             && g.blocks.iter().map(|b| b.instructions.len()).sum::<usize>() == g.instruction_count
@@ -613,7 +710,10 @@ mod tests {
             }
             let op = spc::decode(&b, 0x8000).unwrap();
             let lifted = special::spc(&record(&b[..op.len]), &site).unwrap();
-            assert!(!lifted.statement.code.is_empty());
+            assert!(
+                !lifted.statement.code.is_empty() && !lifted.statement.opaque,
+                "SPC {code:02x}"
+            );
             for alt in 0..4 {
                 let mode = gsu::Mode {
                     alt,
@@ -622,7 +722,10 @@ mod tests {
                 site.fx = Some(mode);
                 let op = gsu::decode(&b, mode).unwrap();
                 let lifted = special::fx(&record(&b[..op.len]), &site).unwrap();
-                assert!(!lifted.statement.code.is_empty());
+                assert!(
+                    !lifted.statement.code.is_empty() && !lifted.statement.opaque,
+                    "GSU {code:02x}"
+                );
             }
         }
     }

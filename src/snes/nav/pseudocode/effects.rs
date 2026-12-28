@@ -36,7 +36,7 @@ pub(super) fn reg(name: &str, bits: u8) -> RegisterSlice {
         bits,
     }
 }
-fn loc(name: &str, bits: u8) -> Location {
+pub(super) fn loc(name: &str, bits: u8) -> Location {
     Location::Register {
         slice: reg(name, bits),
     }
@@ -63,14 +63,14 @@ pub(super) fn binary(op: B, left: Value, right: Value, bits: u8) -> Value {
         bits: bits.into(),
     }
 }
-fn extend(value: Value, bits: u8) -> Value {
+pub(super) fn extend(value: Value, bits: u8) -> Value {
     Value::Extend {
         value: Box::new(value),
         bits: bits.into(),
         signed: false,
     }
 }
-fn test(predicate: Pred, a: Value, b: Value, yes: Value, no: Value, bits: u8) -> Value {
+pub(super) fn test(predicate: Pred, a: Value, b: Value, yes: Value, no: Value, bits: u8) -> Value {
     Value::Select {
         condition: SelectCondition::Compare {
             predicate,
@@ -81,10 +81,10 @@ fn test(predicate: Pred, a: Value, b: Value, yes: Value, no: Value, bits: u8) ->
         bits: bits.into(),
     }
 }
-fn flag(pred: Pred, a: Value, b: Value) -> Value {
+pub(super) fn flag(pred: Pred, a: Value, b: Value) -> Value {
     test(pred, a, b, k(1, 1), k(0, 1), 1)
 }
-fn bit(value: Value, at: u8, bits: u8) -> Value {
+pub(super) fn bit(value: Value, at: u8, bits: u8) -> Value {
     flag(
         Pred::Ne,
         binary(B::And, value, k(1 << at, bits), bits),
@@ -119,6 +119,18 @@ impl Lifted {
         }
         self.ir.status = LiftStatus::Partial;
         self.ir.effects.push(Effect::Opaque { reason: why.into() });
+        self.statement.partial = Some(why.into());
+    }
+    pub fn bounded(&mut self, why: &str, roots: &[&str], memory: bool) {
+        self.ir.status = LiftStatus::Partial;
+        self.ir.effects.push(Effect::BoundedOpaque {
+            reason: why.into(),
+            registers: roots.iter().map(|s| s.to_string()).collect(),
+            memory,
+            flags: false,
+            direction_flag: false,
+            segment_bases: vec![],
+        });
         self.statement.partial = Some(why.into());
     }
     pub fn write(&mut self, destination: Location, value: Value) {
@@ -156,8 +168,24 @@ impl Lifted {
         let target = ControlTarget::Direct { address: target };
         if call {
             self.ir.effects.push(Effect::Call { target });
-            self.statement.code = format!("{name}();");
-            self.partial("unknown call clobbers");
+            if let Some(s) = &site.summary {
+                let args = s
+                    .inputs
+                    .iter()
+                    .filter(|n| n.as_str() != "memory")
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.statement.code = format!("{name}({args});");
+                if !s.writes.is_empty() {
+                    self.statement
+                        .code
+                        .push_str(&format!(" /* writes {} */", s.writes.join(", ")));
+                }
+            } else {
+                self.statement.code = format!("{name}();");
+                self.partial("unknown call clobbers");
+            }
         } else if let Some(cond) = condition {
             self.statement.code = format!("if ({cond}) goto {name};");
             if let Some(next) = site.next
@@ -433,7 +461,13 @@ pub(super) fn cpu(rec: &InstructionRecord, site: &Site) -> Result<Lifted> {
                 "return;".into()
             };
             if n == "rti" {
-                out.partial("interrupt frame");
+                out.bounded(
+                    "interrupt frame",
+                    &[
+                        "S", "N", "V", "P.M", "X", "Y", "P.X", "decimal", "I", "Z", "C", "PBR",
+                    ],
+                    false,
+                );
             }
         }
         "nop" => out.statement.code = "/* nop */".into(),
@@ -617,7 +651,19 @@ pub(super) fn cpu(rec: &InstructionRecord, site: &Site) -> Result<Lifted> {
                     ),
                 );
             } else {
-                out.partial("stack frame or status restore");
+                if n == "plp" {
+                    out.bounded(
+                        "status restore",
+                        &[
+                            "S", "N", "V", "P.M", "X", "Y", "P.X", "decimal", "I", "Z", "C",
+                        ],
+                        false,
+                    );
+                } else if pop {
+                    out.bounded("stack page wrap", &["S", reg, "N", "Z"], false);
+                } else {
+                    out.bounded("stack frame or status push", &["S"], true);
+                }
             }
         }
         "mvn" | "mvp" => {
@@ -627,7 +673,27 @@ pub(super) fn cpu(rec: &InstructionRecord, site: &Site) -> Result<Lifted> {
                 v >> 8,
                 v & 255
             );
-            out.partial("block move and bank effects");
+            out.set("DBR", 8, k(u64::from(v & 255), 8));
+            if let Some(narrow) = f.state.x {
+                let bits = if narrow { 8 } else { 16 };
+                for index in ["X", "Y"] {
+                    let count = binary(B::Add, r("A", bits), k(1, bits), bits);
+                    out.set(
+                        index,
+                        bits,
+                        binary(
+                            if n == "mvn" { B::Add } else { B::Subtract },
+                            r(index, bits),
+                            count,
+                            bits,
+                        ),
+                    );
+                }
+                out.bounded("block transfer memory", &[], true);
+            } else {
+                out.bounded("block transfer index width", &["X", "Y"], true);
+            }
+            out.set("A", 16, k(65535, 16));
         }
         _ => {
             let Some(bits) = w else {
@@ -643,10 +709,10 @@ pub(super) fn cpu(rec: &InstructionRecord, site: &Site) -> Result<Lifted> {
                 if let Some(mem) = arg.location {
                     out.write(mem, if zero { k(0, bits) } else { r(dst, bits) });
                 } else {
-                    out.partial("runtime store address");
+                    out.bounded("runtime store address", &[], true);
                 }
                 if arg.volatile {
-                    out.partial("device write effects");
+                    out.bounded("device write effects", &[], true);
                 }
                 return Ok(out);
             }
@@ -759,7 +825,7 @@ pub(super) fn cpu(rec: &InstructionRecord, site: &Site) -> Result<Lifted> {
                             result = Some(low);
                         }
                     } else {
-                        out.partial("decimal arithmetic");
+                        out.bounded("decimal arithmetic", &["A", "N", "Z", "V", "C"], false);
                     }
                     format!(
                         "{op}{bits}({name}, {src}, C, {})",
@@ -843,7 +909,9 @@ pub(super) fn cpu(rec: &InstructionRecord, site: &Site) -> Result<Lifted> {
                 out.partial("runtime operand");
             }
             if arg.volatile {
-                out.partial("volatile read and flags");
+                if out.statement.partial.is_none() {
+                    out.bounded("volatile read and flags", &["N", "Z"], true);
+                }
             }
             if write && !rmw && update_nz {
                 out.statement.nz = Some(name.clone());
