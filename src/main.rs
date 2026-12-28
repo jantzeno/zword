@@ -2048,6 +2048,9 @@ enum Command {
     },
     /// Decompile a whole function by name or address. One call from a path.
     Decompile {
+        /// SNES rendering style. Select structured or instruction.
+        #[arg(long)]
+        snes_style: Option<zword::snes::nav::pseudocode::Style>,
         #[command(flatten)]
         target: OneCallTarget,
         #[command(flatten)]
@@ -4226,6 +4229,12 @@ fn run(command: Command) -> Result<()> {
                 65_536,
                 4_096,
             )?;
+            if let Some(saved) =
+                zword::snes::nav::pseudocode::replay(&store_path, &binary_id, &graph_id, &graph)?
+            {
+                print_decompiled_by_id(&store_path, &saved)?;
+                return Ok(());
+            }
             let callees =
                 match decompile::callees::for_decompilation(&store_path, &binary_id, &graph) {
                     Ok(names) => names,
@@ -4931,6 +4940,7 @@ fn run(command: Command) -> Result<()> {
         })?,
         Command::FunctionCoverage { target } => target.run(onecall::function_coverage)?,
         Command::Decompile {
+            snes_style,
             mut target,
             detail,
             function,
@@ -4979,6 +4989,7 @@ fn run(command: Command) -> Result<()> {
                 // A brief answer shows no index summary, so a declared
                 // start needs no function index. When a read-time layer
                 // builds one, the call answers again with it (run_with).
+                snes_style,
                 tables_first: detail.detail()? == onecall::Detail::Brief,
             };
             target.annotated_bytes = Some(max_bytes);

@@ -3,7 +3,7 @@
 use super::cpu::Error;
 use anyhow::{Result, ensure};
 
-#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Mode {
     pub alt: u8,
     pub source: u8,

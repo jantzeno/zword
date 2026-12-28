@@ -32,6 +32,17 @@ requires `wla-spc700`. The harness recursively checks `.spc` files in that
 directory, compares discovered and exported instruction counts, and
 verifies that the rebuilt file includes all original metadata.
 
+## Optional pseudocode checks
+
+Add `--pseudocode 2` to sample up to two routines from each processor
+view, including a saved trace view when a reference is supplied. Choose
+a sample size from 1 through 32. The harness checks the first 32 entries
+and takes routines up to 4,096 code bytes so each fits the instruction
+budget. It verifies that the pinned first page has source spans and
+tokens, checks that the effect counts add up, and prints aggregate
+routine, instruction, block and structure counts. These counts describe
+the sample and do not establish semantic correctness.
+
 ## Optional reference comparison
 
 To measure discovery against a private listing, add

@@ -3486,6 +3486,8 @@ struct BlockLocation {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Manifest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snes: Option<Box<crate::snes::nav::pseudocode::Snapshot>>,
     store_version: u32,
     binary_id: String,
     analyzer_version: String,
@@ -5185,6 +5187,45 @@ pub(crate) fn stage_function_unflushed_with(
     profile: AnalysisProfile,
     uniform_index_mode: bool,
 ) -> Result<UnflushedFunction> {
+    stage_with_snes(root, binary_id, graph, profile, uniform_index_mode, None)
+}
+
+pub(crate) fn save_snes_function(
+    root: &Path,
+    binary_id: &str,
+    graph: &FunctionGraph,
+    snapshot: &crate::snes::nav::pseudocode::Snapshot,
+) -> Result<SavedFunction> {
+    stage_with_snes(
+        root,
+        binary_id,
+        graph,
+        AnalysisProfile::Current,
+        false,
+        Some(snapshot),
+    )?
+    .sync()?
+    .publish()
+}
+pub(crate) fn snes_snapshot(
+    root: &Path,
+    id: &str,
+    address: u64,
+    pin: &str,
+) -> Result<Option<Box<crate::snes::nav::pseudocode::Snapshot>>> {
+    let dir = function_dir(root, id, address)?;
+    let saved = requested_graph(&dir, id, address, Some(pin), false)?;
+    Ok(saved.manifest.snes.clone())
+}
+
+fn stage_with_snes(
+    root: &Path,
+    binary_id: &str,
+    graph: &FunctionGraph,
+    profile: AnalysisProfile,
+    uniform_index_mode: bool,
+    snes: Option<&crate::snes::nav::pseudocode::Snapshot>,
+) -> Result<UnflushedFunction> {
     ensure!(
         !uniform_index_mode || graph.arm_mode.is_some(),
         "a graph without an ARM32 mode cannot record an inferred one"
@@ -5203,6 +5244,7 @@ pub(crate) fn stage_function_unflushed_with(
 
     let mut writer = BufWriter::new(file);
     let origin = GraphOrigin {
+        snes,
         uniform_index_mode,
         large_pe_imports: large_pe_imports(root, binary_id),
     };
@@ -5270,6 +5312,7 @@ pub(crate) fn stage_function_in_batch(
     let compact =
         profile.recovers_function_bounds() && graph.call_targets.len() <= MAX_GRAPH_CALL_TARGETS;
     let origin = GraphOrigin {
+        snes: None,
         uniform_index_mode: false,
         large_pe_imports: large_pe_imports(root, binary_id),
     };
@@ -5326,7 +5369,7 @@ fn stage_encoded(
     binary_id: &str,
     graph: &FunctionGraph,
     profile: AnalysisProfile,
-    origin: GraphOrigin,
+    origin: GraphOrigin<'_>,
     mut encoder: batch_pack::EntryEncoder,
     encoded: EncodedGraph,
     compact: bool,
@@ -5434,7 +5477,8 @@ impl EncodedGraph {
 /// What a graph's manifest records of how it was made and its analysis
 /// result does not say.
 #[derive(Clone, Copy, Default)]
-struct GraphOrigin {
+struct GraphOrigin<'a> {
+    snes: Option<&'a crate::snes::nav::pseudocode::Snapshot>,
     uniform_index_mode: bool,
     large_pe_imports: bool,
 }
@@ -5454,7 +5498,7 @@ fn encode_graph_with(
     binary_id: &str,
     graph: &FunctionGraph,
     profile: AnalysisProfile,
-    origin: GraphOrigin,
+    origin: GraphOrigin<'_>,
 ) -> Result<EncodedGraph> {
     let call_targets_truncated = graph.call_targets.len() > MAX_GRAPH_CALL_TARGETS;
     let mut warnings = graph.warnings.clone();
@@ -5491,6 +5535,7 @@ fn encode_graph_with(
     let block_digest = crate::analysis::hex(&hasher.finalize());
     let block_file = format!("blocks-{block_digest}.jsonl");
     let manifest = Manifest {
+        snes: origin.snes.cloned().map(Box::new),
         store_version: STORE_VERSION,
         binary_id: binary_id.to_owned(),
         analyzer_version: analyzer_version(

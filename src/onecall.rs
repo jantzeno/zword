@@ -6361,6 +6361,7 @@ pub struct DecompileOptions {
     /// differ (they have the row): a caller with such layers answers again
     /// with [`Session::answer_again`].
     pub tables_first: bool,
+    pub snes_style: Option<crate::snes::nav::pseudocode::Style>,
 }
 
 impl Default for DecompileOptions {
@@ -6372,6 +6373,7 @@ impl Default for DecompileOptions {
             compact_evidence: false,
             assume_entry: false,
             tables_first: false,
+            snes_style: None,
         }
     }
 }
@@ -6506,6 +6508,7 @@ pub fn attach_decompilations(
             compact_evidence: false,
             assume_entry,
             tables_first: false,
+            snes_style: None,
         };
         match decompile(session, subject, options) {
             Ok(value) => {
@@ -6579,6 +6582,7 @@ fn main_from_entry(session: &Session<'_>) -> Option<(u64, u64)> {
         compact_evidence: false,
         assume_entry: true,
         tables_first: false,
+        snes_style: None,
     };
     let decompiled = decompile(session, &Subject::Address(entry), options).ok()?;
     let text = decompiled["pseudocode"].as_str()?;
@@ -7047,13 +7051,23 @@ fn decompile_function(
     // An image opened to find a declared start, handed to the analysis.
     let mut snes_quick = None;
     if let Some(index) = crate::snes::nav::Index::open(session.root, session.binary_id)? {
-        let Some((row, quick)) = index.quick(session.root, subject)? else {
+        let Some((row, quick)) = index.quick(
+            session.root,
+            subject,
+            options.snes_style.unwrap_or_default(),
+        )?
+        else {
             return Ok(session.unsupported(
-                "Select a discovered 65C816 routine. Use snes-refine to add an entry.",
+                "Select a discovered routine in this processor view. Use snes-refine to add an entry.",
             ));
         };
         function_row = row;
         snes_quick = Some(quick);
+    } else {
+        ensure!(
+            options.snes_style.is_none(),
+            "snes_style requires a SNES image"
+        );
     }
     let mut declared = match (
         subject,

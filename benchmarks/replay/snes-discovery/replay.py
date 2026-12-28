@@ -138,11 +138,40 @@ def check_graphics(run, path, project, summary):
     raise ValueError('no launch with a resolved caller and graphics entry')
 
 
-def replay(cli, root, tmp, ref, save_trace, snapshots):
+def replay(cli, root, tmp, ref, save_trace, snapshots, pseudocode):
     def run(*args):
         out = subprocess.run([cli, *args], cwd=tmp, capture_output=True, text=True)
         require(out.returncode == 0, f'{args[0]} failed')
         return json.loads(out.stdout)
+
+    metrics = Counter()
+
+    def sample(saved):
+        if not pseudocode:
+            return
+        for key in ('binary_id', 'superfx_binary_id', 'sa1_binary_id'):
+            view = saved.get(key)
+            if not view:
+                continue
+            page = run('functions', view, '--limit', '32')
+            routines = [r for r in page['functions'] if r['code_bytes'] <= 4096]
+            for row in routines[:pseudocode]:
+                pc = row['address']
+                answer = run('decompile', view, pc, '--detail', 'full')
+                pin = answer['decompilation']
+                saved_page = run('read-decompilation', view, pc, pin['artifact_id'])
+                counts = pin['coverage']
+                require(counts == saved_page['coverage'] and saved_page['lines'],
+                        'missing or inconsistent pinned pseudocode')
+                require(counts['recorded_instructions'] == sum(
+                    counts['rendered_' + k] for k in ('exact', 'partial', 'opaque')),
+                    'inconsistent effect counts')
+                require(all(line.get('source') and line.get('tokens')
+                            for line in saved_page['lines']), 'missing instruction evidence')
+                metrics[row['architecture'] + '_routines'] += 1
+                metrics.update({key: counts[key] for key in (
+                    'rendered_exact', 'rendered_partial', 'rendered_opaque',
+                    'structured_loops', 'structured_diamonds', 'blocks')})
 
     def build(path, rom, prefix, trace=None):
         with TemporaryDirectory(dir=tmp) as work:
@@ -177,8 +206,10 @@ def replay(cli, root, tmp, ref, save_trace, snapshots):
                 f'input {number} failed header or checksum validation')
         family = hardware(info['snes'])
         require(not info['snes'].get('unsupported'), f'input {number} unexpectedly unsupported')
-        if family == 'SA-1':
+        if family == 'SA-1' or pseudocode:
             saved = run('snes-analyze', path)
+            sample(saved)
+        if family == 'SA-1':
             secondary = run('function-coverage', saved['sa1_binary_id'])
             require(secondary['architecture'] == 'sa1', 'wrong SA-1 view')
             require(secondary['coverage']['instructions'] == saved['sa1_instructions'],
@@ -196,6 +227,8 @@ def replay(cli, root, tmp, ref, save_trace, snapshots):
         trace = tmp / 'states.tsv'
         expected, states = reference(project, rom, trace, len(rom) // summary['banks'])
         traced, evidence = build(path, rom, prefix, trace)
+        if pseudocode:
+            sample(run('snes-analyze', path, '--trace', trace))
         require(evidence['observed_states'] == len(states), 'wrong number of CPU states')
         observed = {r[0] for r in states}
         require(evidence['observed_starts'] == len(observed), 'wrong number of observed starts')
@@ -218,6 +251,7 @@ def replay(cli, root, tmp, ref, save_trace, snapshots):
         require(captures, 'no SPC snapshots found')
         for path in captures:
             saved = run('snes-analyze', path.resolve())
+            sample(saved)
             require(saved['architecture'] == 'spc700', 'wrong snapshot architecture')
             with TemporaryDirectory(dir=tmp) as work:
                 sound = Path(work) / 'sound'
@@ -229,6 +263,10 @@ def replay(cli, root, tmp, ref, save_trace, snapshots):
                         'snapshot rebuild differs')
         print(len(captures), 'SPC snapshots rebuilt byte for byte')
 
+    if pseudocode:
+        require(metrics, 'no eligible pseudocode samples')
+        print('pseudocode', json.dumps(metrics, sort_keys=True))
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
@@ -237,8 +275,12 @@ if __name__ == '__main__':
     parser.add_argument('--snapshots', type=Path, help='also replay a local SPC directory')
     parser.add_argument('--reference', type=Path, nargs=2, metavar=('INPUT', 'PROJECT'))
     parser.add_argument('--save-trace', type=Path, help='keep normalized states at a new TSV path')
+    parser.add_argument('--pseudocode', type=int, default=0, metavar='N',
+                        help='sample up to N eligible routines per view (1..32)')
     args = parser.parse_args()
+    if not 0 <= args.pseudocode <= 32:
+        parser.error('pseudocode sample must be between 0 and 32')
     if args.save_trace and not args.reference:
         parser.error('--save-trace requires --reference')
     with TemporaryDirectory(prefix='zword-snes-') as tmp:
-        replay(args.cli.resolve(), args.snes_directory.resolve(), Path(tmp), args.reference, args.save_trace, args.snapshots)
+        replay(args.cli.resolve(), args.snes_directory.resolve(), Path(tmp), args.reference, args.save_trace, args.snapshots, args.pseudocode)

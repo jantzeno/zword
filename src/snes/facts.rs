@@ -29,7 +29,7 @@ impl Value {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Saved {
-    Status(State),
+    Status(State, Option<bool>),
     Data(Value, bool),
 }
 
@@ -41,6 +41,7 @@ pub(super) struct Facts {
     b: Option<u8>,
     pub x: Value,
     pub y: Value,
+    pub decimal: Option<bool>,
     pub dp: Option<u16>,
     pub db: Option<u8>,
     pub pbr: Option<u8>,
@@ -63,6 +64,7 @@ impl Facts {
     }
     pub fn reset() -> Self {
         Self {
+            decimal: Some(false),
             dp: Some(0),
             db: Some(0),
             ..Self::default()
@@ -84,6 +86,9 @@ impl Facts {
         }
         if self.y != other.y {
             self.y = Value::Unknown;
+        }
+        if self.decimal != other.decimal {
+            self.decimal = None;
         }
         if self.dp != other.dp {
             self.dp = None;
@@ -139,6 +144,21 @@ impl Facts {
     fn invalidate(&mut self) {
         self.stack.clear();
         self.damaged = true;
+    }
+
+    pub fn stack_bytes(&self) -> Option<u8> {
+        (!self.damaged).then(|| {
+            self.stack
+                .iter()
+                .map(|item| {
+                    if matches!(item, Saved::Data(_, false)) {
+                        2
+                    } else {
+                        1
+                    }
+                })
+                .sum()
+        })
     }
 
     pub fn balanced(&self) -> bool {
@@ -291,6 +311,13 @@ impl Facts {
     pub fn step(&mut self, pc: u32, op: Op, state: State) -> State {
         use Value::*;
         let mut next = state.after(op);
+        match op.name {
+            "sed" => self.decimal = Some(true),
+            "cld" => self.decimal = Some(false),
+            "rep" | "sep" if op.value & 8 != 0 => self.decimal = Some(op.name == "sep"),
+            "plp" | "rti" => self.decimal = None,
+            _ => {}
+        }
         let immediate = if matches!(op.addr, Addr::ImmM | Addr::ImmX) {
             Constant(op.value as u16)
         } else {
@@ -304,9 +331,10 @@ impl Facts {
             _ => None,
         };
         match op.name {
-            "php" => self.stack.push(Saved::Status(state)),
+            "php" => self.stack.push(Saved::Status(state, self.decimal)),
             "plp" => match self.stack.pop() {
-                Some(Saved::Status(saved)) if saved.e == state.e && state.e.is_some() => {
+                Some(Saved::Status(saved, decimal)) if saved.e == state.e && state.e.is_some() => {
+                    self.decimal = decimal;
                     next = saved
                 }
                 _ => self.invalidate(),

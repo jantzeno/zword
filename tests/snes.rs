@@ -270,6 +270,12 @@ fn superfx_launch_navigation_delay_slot_and_rebuild() {
     let cpu = saved["binary_id"].as_str().unwrap();
     let fx = saved["superfx_binary_id"].as_str().unwrap();
     assert_ne!(cpu, fx);
+    let fx_code = cli(root, &["decompile", fx, "0x8020", "--detail", "full"]);
+    let code = fx_code["pseudocode"].as_str().unwrap();
+    assert!(
+        code.contains("R0 = gsu_load16(RAMBR, 0x0008)") && code.contains("L000030()"),
+        "{code}"
+    );
     assert_eq!(
         cli(root, &["function-at", fx, "0x8028"])["function"]["name"],
         "L000020"
@@ -458,6 +464,12 @@ fn snes_io_requires_proven_banks_and_tracks_dma() {
     let id = view["binary_id"].as_str().unwrap();
     let window = cli(root, &["instructions-at", id, "0x8000", "--count", "2"]);
     assert_eq!(window["instructions"][1]["target_name"], "DMAP0");
+    let answer = cli(root, &["decompile", id, "0x8000"]);
+    let code = answer["pseudocode"].as_str().unwrap();
+    assert!(
+        code.contains("DMA source 0x008020") && code.contains("DMA destination VMDATAL"),
+        "{code}"
+    );
     for reg in ["0x802118", "VMDATAL"] {
         assert_eq!(
             cli(root, &["xrefs", id, reg])["references"][0]["access"],
@@ -513,6 +525,14 @@ fn snes_spc_snapshot_preserves_metadata_and_aram() {
     let saved = cli(root, &["snes-analyze", "dump.spc"]);
     let id = saved["binary_id"].as_str().unwrap();
     assert_eq!(saved["architecture"], "spc700");
+    let code = cli(root, &["decompile", id, "0x206"]);
+    assert!(
+        code["pseudocode"]
+            .as_str()
+            .unwrap()
+            .contains("write8(DSPDATA, A)"),
+        "{code}"
+    );
     assert_eq!(cli(root, &["functions", id])["total"], 2);
     assert_eq!(
         cli(root, &["xrefs", id, "DSPDATA"])["references"][0]["site"],
@@ -565,6 +585,11 @@ fn snes_sa1_reset_dispatch_uses_a_distinct_processor_view() {
     let id = view["binary_id"].as_str().unwrap();
     let sa = view["sa1_binary_id"].as_str().unwrap();
     assert_eq!(view["sa1_instructions"], 3);
+    let code = cli(root, &["decompile", sa, "0xc00020"]);
+    assert!(
+        code["pseudocode"].as_str().unwrap().contains("A8 = 0x2"),
+        "{code}"
+    );
     assert_eq!(
         cli(root, &["function-at", sa, "0xc00020"])["function"]["architecture"],
         "sa1"
@@ -661,5 +686,175 @@ fn snes_wram_copy_is_bounded_and_review_targets_are_processor_specific() {
     assert_eq!(
         cli(root, &["xrefs", fx, "0x8010"])["references"][0]["evidence"],
         "gsu_review"
+    );
+}
+
+#[test]
+fn snes_structured_branch_loop_and_instruction_view() {
+    let tmp = Scratch::new("snes-structure");
+    let root = &tmp.0;
+    for (bytes, expected) in [
+        (
+            &[0xc9, 3, 0xd0, 4, 0xa2, 1, 0x80, 2, 0xa2, 2, 0x60][..],
+            "if (A8 == 0x3) {",
+        ),
+        (&[0xca, 0xd0, 0xfd, 0x60], "while (X8 != 0);"),
+        (
+            &[0xe0, 3, 0xb0, 3, 0xe8, 0x80, 0xf9, 0x60],
+            "while (X8 < 0x3) {",
+        ),
+    ] {
+        fs::write(root.join("rom"), snes(bytes)).unwrap();
+        let view = cli(root, &["snes-analyze", "rom"]);
+        let id = view["binary_id"].as_str().unwrap();
+        let normal = cli(root, &["decompile", id, "0x8000", "--detail", "full"]);
+        let text = normal["pseudocode"].as_str().unwrap();
+        assert!(text.contains(expected), "{text}");
+        if bytes[0] == 0xc9 {
+            assert!(text.contains("} else {"), "{text}");
+            let proof = cli(
+                root,
+                &["decompile", id, "0x8000", "--detail", "full", "--evidence"],
+            );
+            let branch = &proof["lines"][1];
+            assert_eq!(branch["source"]["bytes"], "c903", "{branch}");
+            assert_eq!(branch["control_address"], "0x8002", "{branch}");
+            assert!(text.contains("inputs A"));
+        }
+        let raw = cli(
+            root,
+            &[
+                "decompile",
+                id,
+                "0x8000",
+                "--snes-style",
+                "instruction",
+                "--detail",
+                "full",
+            ],
+        );
+        assert!(
+            raw["pseudocode"].as_str().unwrap().contains("goto L"),
+            "{raw}"
+        );
+        let pin = normal["decompilation"]["artifact_id"].as_str().unwrap();
+        assert_ne!(pin, raw["decompilation"]["artifact_id"]);
+        let page = cli(root, &["read-decompilation", id, "0x8000", pin]);
+        let graph = page["graph_artifact_id"].as_str().unwrap();
+        let replay = cli(
+            root,
+            &[
+                "decompile-id",
+                id,
+                "--address",
+                "0x8000",
+                "--graph-artifact-id",
+                graph,
+            ],
+        );
+        assert_eq!(replay["artifact_id"], pin, "{replay}");
+    }
+}
+
+#[test]
+fn snes_reviewed_switch_and_pinned_names() {
+    let tmp = Scratch::new("snes-pin");
+    let root = &tmp.0;
+    fs::write(
+        root.join("rom"),
+        snes(&[0x7c, 4, 0x80, 0xea, 8, 0x80, 9, 0x80, 0x60, 0x60]),
+    )
+    .unwrap();
+    let saved = cli(root, &["snes-analyze", "rom"]);
+    let id = saved["binary_id"].as_str().unwrap();
+    let edits = r#"[{"kind":"table","key":"jump","site":"8000","address":"8004","count":2,"width":2},
+        {"kind":"label","key":"name","address":"8008","name":"Update"},
+        {"kind":"comment","key":"note","address":"8000","text":"dispatch"}]"#;
+    cli(root, &["snes-refine", id, "--edits", edits]);
+    let a = cli(root, &["decompile", id, "0x8000", "--detail", "full"]);
+    let code = a["pseudocode"].as_str().unwrap();
+    for s in [
+        "switch (",
+        "goto Update;",
+        "goto L000009;",
+        "unknown_target()",
+        "dispatch",
+    ] {
+        assert!(code.contains(s), "{code}");
+    }
+    let pin = &a["decompilation"];
+    cli(
+        root,
+        &[
+            "snes-refine",
+            id,
+            "--edits",
+            r#"[{"kind":"label","key":"name","address":"8008","name":"Refresh"}]"#,
+        ],
+    );
+    let now = cli(root, &["decompile", id, "0x8000", "--detail", "full"]);
+    assert!(
+        now["pseudocode"]
+            .as_str()
+            .unwrap()
+            .contains("goto Refresh;")
+    );
+    let replay = cli(
+        root,
+        &[
+            "decompile-id",
+            id,
+            "--address",
+            "0x8000",
+            "--graph-artifact-id",
+            pin["graph_artifact_id"].as_str().unwrap(),
+        ],
+    );
+    assert_eq!(replay["artifact_id"], pin["artifact_id"]);
+}
+
+#[test]
+fn snes_native_stack_ram_and_ambiguous_state() {
+    let tmp = Scratch::new("snes-ram");
+    let root = &tmp.0;
+    fs::write(
+        root.join("rom"),
+        snes(&[
+            0x18, 0xfb, 0xc2, 0x30, 0x48, 0xa3, 1, 0x85, 0x10, 0x68, 0x28, 0xa5, 0x20, 0x60,
+        ]),
+    )
+    .unwrap();
+    let saved = cli(root, &["snes-analyze", "rom"]);
+    let id = saved["binary_id"].as_str().unwrap();
+    cli(
+        root,
+        &[
+            "annotate",
+            id,
+            "--kind",
+            "global_name",
+            "--address",
+            "0x7e0010",
+            "--value",
+            "score",
+        ],
+    );
+    let a = cli(root, &["decompile", id, "0x8000", "--detail", "full"]);
+    let code = a["pseudocode"].as_str().unwrap();
+    for part in [
+        "push16(A16)",
+        "read16(local_2",
+        "write16(score, A16)",
+        "pop16()",
+        "ambiguous register width",
+    ] {
+        assert!(code.contains(part), "{code}");
+    }
+    let raw = cli(root, &["decompile", id, "0x8000", "--no-annotations"]);
+    assert!(
+        raw["pseudocode"]
+            .as_str()
+            .unwrap()
+            .contains("write16(0x7E0010")
     );
 }

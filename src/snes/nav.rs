@@ -19,7 +19,7 @@ use std::{
     path::Path,
 };
 
-pub(crate) mod pseudocode;
+pub mod pseudocode;
 
 pub struct Index {
     rom: Vec<u8>,
@@ -267,7 +267,7 @@ impl Index {
         json!({"address":hex(self.cart.canonical(i).into()),"name":self.name(i),"stable_label":label(i),"comment":self.cart.review.comments.get(&i),"rom_offset":i,
             "architecture":architecture(&self.cart,self.code.cells[i].gsu.is_some(),self.code.cells[i].sa1),"file_offset":self.cart.prefix_bytes+i,"name_inferred_from":if self.cart.review.names.contains_key(&i){"review"}else{"rom_offset"},
             "evidence":if self.code.cells[i].observed!=0 {"observed"}else if self.code.cells[i].manual{"review"}else{"inferred"},
-            "code_bytes":self.lengths[&i],"extent":"reachable_instructions","decompilable":self.cart.spc.is_none() && self.code.cells[i].gsu.is_none()})
+            "code_bytes":self.lengths[&i],"extent":"reachable_instructions","decompilable":true})
     }
     fn base(&self) -> Value {
         json!({"status":"partial","source":"snes_discovery","binary_id":self.id,"revision":self.cart.review.revision,

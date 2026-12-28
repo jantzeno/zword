@@ -500,12 +500,10 @@ fn discovery_summary(tool: &Tool) -> String {
 
 fn compact_parameter_description(tool: &str, name: &str) -> Option<&'static str> {
     match (tool, name) {
-        ("decompile", "with_evidence") => Some(
-            "Verbose line records with token provenance IDs. Use compact_evidence for line sources or instruction_limit for decoded bytes.",
-        ),
-        ("decompile", "max_bytes") => {
-            Some("Pseudocode bytes (1 to 1048576, default 32768). Follow next_call for more.")
+        ("decompile", "with_evidence") => {
+            Some("Line records with token provenance IDs. Use compact_evidence for source spans.")
         }
+        ("decompile", "max_bytes") => Some("Pseudocode bytes (1..1048576, default 32768)."),
         ("decompile", "offset") => Some("First pseudocode line, default 0, from next_offset."),
         ("decompile", "instruction_address") => {
             Some("Anchor a decoded window at this VA on any page. Default 16 rows.")
@@ -513,9 +511,9 @@ fn compact_parameter_description(tool: &str, name: &str) -> Option<&'static str>
         ("decompile", "instruction_limit") => {
             Some("Original-byte evidence for 1 to 64 rows. Add immediates for decimal operands.")
         }
-        ("decompile", "instruction_before") => Some(
-            "Preceding rows count within instruction_limit. Default one third of the limit. Use 0 for forward only.",
-        ),
+        ("decompile", "instruction_before") => {
+            Some("Preceding rows, default 1/3 of instruction_limit. 0 for forward only.")
+        }
         ("decompile", "entry") => Some("Use executable entry instead of name or address."),
         ("decompile", "types") => {
             Some("Apply saved types to field and parameter names and prototypes. Default true.")
@@ -4738,6 +4736,8 @@ impl FunctionRef {
 
 #[derive(Deserialize, JsonSchema)]
 struct DecompileOneCallRequest {
+    /// SNES only. structured (default) or instruction.
+    snes_style: Option<String>,
     #[serde(flatten)]
     binary: BinaryRef,
     #[serde(flatten)]
@@ -10519,6 +10519,11 @@ impl Zword {
                     65_536,
                     4_096,
                 )?;
+                if let Some(saved) =
+                    zword::snes::nav::pseudocode::replay(&state.store, &id, &graph_id, &graph)?
+                {
+                    return semantic_summary(&saved, false);
+                }
                 let callees = decompile::callees::for_decompilation(&state.store, &id, &graph)?;
                 let output = decompile::pipeline::run_owned_with(graph, &context, callees.as_ref());
                 let saved = decomp_store::save_output(&state.store, &id, &graph_id, &output)?;
@@ -11926,7 +11931,12 @@ impl Zword {
                 "instruction_before requires instruction_address and must be less than instruction_limit"
             ));
         }
+        let snes_style = match request.snes_style.as_deref().map(str::parse).transpose() {
+            Ok(style) => style,
+            Err(e) => return failure(e),
+        };
         let options = onecall::DecompileOptions {
+            snes_style,
             offset: request.offset.unwrap_or(0),
             max_bytes: request.max_bytes.unwrap_or(onecall::MCP_DECOMPILE_BYTES),
             with_evidence: request.with_evidence,
@@ -11941,6 +11951,9 @@ impl Zword {
         } else {
             request.function.arguments()
         };
+        if let Some(style) = snes_style {
+            arguments["snes_style"] = json!(style);
+        }
         arguments["offset"] = json!(options.offset);
         arguments["max_bytes"] = json!(options.max_bytes);
         arguments["max_reply_bytes"] = json!(budget);
@@ -19669,6 +19682,17 @@ mod tests {
         let request = serde_json::from_value(json!({"binary_id":saved["binary_id"],"limit":1}))?;
         let pending = structured(service.snes_candidates(Parameters(request)).await);
         assert_eq!(pending["revision"], 1);
+        for style in ["instruction", "structured"] {
+            let args = json!({"binary_id":saved["binary_id"],"address":"0x8004","snes_style":style,"detail":"full"});
+            let answer = structured(
+                service
+                    .decompile(Parameters(serde_json::from_value(args)?))
+                    .await,
+            );
+            let text = answer["pseudocode"].as_str().expect("SNES pseudocode");
+            assert!(text.contains("done") && text.contains("return;"), "{text}");
+            assert_eq!(text.contains("void "), style == "structured");
+        }
         let args = json!({"binary_id":saved["binary_id"],"expected_revision":1,"edits":[{"key":"bad","kind":"data","address":"8002","length":1}]});
         let bad = service
             .snes_refine(Parameters(serde_json::from_value(args)?))
@@ -22821,6 +22845,7 @@ mod tests {
         function: FunctionRef,
     ) -> Parameters<DecompileOneCallRequest> {
         Parameters(DecompileOneCallRequest {
+            snes_style: None,
             entry: false,
             export: None,
             max_reply_bytes: None,

@@ -230,9 +230,9 @@ A [SNES cartridge](snes.md) supports inspection, mapped reads and
 discovery by default. Use `snes-analyze` to save a view with optional CPU
 trace evidence. It returns a separate processor ID for Super FX or SA-1.
 Use `snes-candidates` to inspect unresolved transfers and `snes-refine` to
-record decisions on the saved view. Use `decompile` for partial 65C816
-pseudocode. Standalone SPC snapshots support SPC700 disassembly and
-navigation. Use `snes-export` to write a WLA-DX project to a new directory.
+record decisions on the saved view. Use `decompile` for structured
+pseudocode on 65C816, SA-1, Super FX or standalone SPC700 routines.
+Pass `--snes-style instruction` for one statement per instruction. Use `snes-export` to write a WLA-DX project to a new directory.
 
 A Game Boy Advance ROM opens directly with `inspect`, `decompile` and the sweep
 commands. Use `firmware select` to map code the program copies to work RAM

@@ -145,13 +145,58 @@ can identify a source address and the first destination register.
 These references alone do not classify the source bytes. Check
 `analysis.json` for register accesses and DMA sources.
 
-Use `decompile` on a discovered 65C816 routine by name or address. The
-result is partial pseudocode with original byte spans and explicit gaps.
-It does not model all flags, memory effects or indirect control flow.
-The limit is 4,096 instructions per routine. Use the returned entry
-address and decompilation artifact ID with `read-decompilation` or MCP
-`read_decompilation` to page through that exact result. Super FX and SPC700
-remain disassembly-only.
+Use `decompile` on a discovered routine by name or address. Select the
+CPU, SA-1, Super FX or SPC700 view with its binary ID. A saved trace
+affects only the selected view. Each request covers one routine with
+up to 4,096 instructions.
+
+```sh
+zword decompile "$view" 0x008000 --snes-style instruction --text
+zword decompile "$view" 0x008000 --detail full --evidence
+zword read-decompilation "$view" "$entry" "$pin"
+zword read-decompilation-diagnostics "$view" "$entry" "$pin"
+zword read-semantic-document "$view" "$entry" "$pin" ssa
+```
+
+The default `structured` style combines a comparison and a branch when
+the flag definition reaches the branch. Simple single-entry regions can
+become `if`, `else`, `while` or `do` blocks. A switch lists known
+destination addresses and keeps a default for unknown targets. Other
+edges remain jumps. Choose `instruction` for one labeled line per
+recorded instruction. MCP `decompile` accepts `snes_style` with the
+same values.
+
+On 65C816 and SA-1, `A8` updates only the low byte of the accumulator.
+Narrow X and Y writes clear their high bytes. `P.X` and `P.M` select
+widths. The renderer shows register inputs when an entry block reads
+incoming values, and identifies stack slots inside known native pushes.
+It makes no calling convention assumptions. Unknown banks, direct page
+bases and pointer reads stay symbolic. Low RAM mirrors use the canonical
+WRAM address for `global_name` annotations. For example, name a word
+at offset 16 with the following command.
+
+```sh
+zword annotate "$view" --kind global_name --address 0x7e0010 --value counter
+```
+
+Super FX output uses the saved ALT and register selectors. A transfer
+marked `after_delay` evaluates the condition before the slot and transfers
+after it. SPC700 output uses the snapshot's 16-bit address space and
+keeps direct-page selection explicit when unknown. Look for `gap`
+comments and diagnostics on operations such as decimal arithmetic,
+device effects, unknown call clobbers and unsupported instructions.
+Rendered code is partial even if all recorded instructions have effects.
+
+In a full answer, set `entry` to the returned address and `pin` to
+`decompilation.artifact_id`. Use `read-decompilation` or MCP
+`read_decompilation` to page the saved result. The graph fixes processor
+state, review names, comments, revision and style. Running
+`decompile-id` with that graph pin replays the same decisions. Ordinary
+annotations are applied when presenting a fresh answer. The IR and SSA
+documents retain the machine effects and definitions. In the SSA
+document, `snes_origins` maps token origin IDs to instruction indexes
+and their addresses. Coverage counts instructions independently of how
+many lines a structured region uses.
 
 ## Inspect a sound snapshot
 

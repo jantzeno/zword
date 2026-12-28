@@ -1,20 +1,537 @@
-//! A conservative per-routine listing. Never infer widths across an unresolved edge.
+//! SNES routine graphs retain the processor state and reviewed names with
+//! the graph pin. Rendering a pin never consults a newer analysis.
 use super::{Index, Subject, Value, endpoints, label};
 use crate::{
     analysis::{
         AnalysisStatus, Block, BoundaryConfidence, FunctionGraph, InstructionRecord, Limits,
         RecordBytes, Successors,
     },
-    decomp_store,
-    decompile::{self, DecompilationStatus, SourceLine, SourceSpan, Unknown},
-    ir,
+    decomp_store::{self, SavedDecompilation},
+    ir::{self, FunctionIr, LiftStatus},
     lookup::{QuickDecompilation, QuickGraph},
-    snes::cpu::{self, Addr, Op},
+    snes::{cpu, discovery::Inputs, gsu, spc},
     ssa, store,
 };
 use anyhow::{Context, Result, ensure};
-use std::{collections::BTreeMap, path::Path};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
+mod effects;
+mod render;
+mod special;
+
+const VERSION: u8 = 2;
+const MAX_INSNS: usize = 4096;
+
+#[derive(Clone, Copy, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Style {
+    #[default]
+    Structured,
+    Instruction,
+}
+impl std::str::FromStr for Style {
+    type Err = anyhow::Error;
+    fn from_str(text: &str) -> Result<Self> {
+        match text {
+            "structured" => Ok(Self::Structured),
+            "instruction" => Ok(Self::Instruction),
+            _ => anyhow::bail!("expected structured or instruction for snes_style"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Snapshot {
+    profile: u8,
+    revision: u64,
+    style: Style,
+    sites: BTreeMap<u64, Site>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Site {
+    input: Inputs,
+    fx: Option<gsu::Mode>,
+    name: String,
+    comment: Option<String>,
+    register: Option<String>,
+    data_label: Option<String>,
+    targets: BTreeMap<u64, String>,
+    next: Option<u64>,
+    problem: Option<String>,
+    delay: bool,
+    notes: Vec<String>,
+    observed: bool,
+}
+
+impl Site {
+    fn single(&self) -> Option<(u64, &str)> {
+        if self.targets.len() != 1 {
+            return None;
+        }
+        self.targets
+            .first_key_value()
+            .map(|(&a, n)| (a, n.as_str()))
+    }
+}
+
+impl Index {
+    fn routine(&self, start: usize, style: Style) -> Result<(FunctionGraph, Snapshot)> {
+        let pc = |p| u64::from(self.cart.canonical(p));
+        let entry = pc(start);
+        let mut sites = BTreeMap::new();
+        let mut targets = BTreeSet::new();
+        let mut positions = self
+            .owners
+            .iter()
+            .filter_map(|(&p, &f)| (f == Some(start) && self.visible(p)).then_some(p))
+            .collect::<Vec<_>>();
+        ensure!(
+            (1..=MAX_INSNS).contains(&positions.len()),
+            "expected 1 to {MAX_INSNS} reachable instructions"
+        );
+        positions.sort_by_key(|&p| (p != start, p));
+        let mut outgoing = BTreeMap::<usize, Vec<_>>::new();
+        for e in &self.code.edges {
+            if self.source_visible(e)
+                && let Some(p) = self.offset(e.source.into())
+                && self.owner(p) == Some(start)
+            {
+                outgoing.entry(p).or_default().push(e);
+            }
+        }
+        let mut leaders = BTreeSet::from([entry]);
+        let mut records = Vec::new();
+        for p in positions {
+            let c = self.code.cells[p];
+            let address = pc(p);
+            let mut site = Site {
+                name: self.name(p),
+                comment: self.cart.review.comments.get(&p).cloned(),
+                input: self.code.inputs.get(&p).copied().unwrap_or(Inputs {
+                    state: c.state,
+                    ..Default::default()
+                }),
+                fx: c.gsu,
+                observed: c.observed != 0,
+                problem: c.issue.map(str::to_owned),
+                ..Default::default()
+            };
+            let mut successors = Successors::new();
+            let mut call = false;
+            let mut returned = false;
+            let mut regs = BTreeSet::new();
+            let mut notes = BTreeSet::new();
+            for e in outgoing.remove(&p).unwrap_or_default() {
+                if e.evidence == "dma_source" {
+                    notes.insert(format!("DMA source 0x{:06X}", e.target));
+                    continue;
+                }
+                if e.kind == "hardware" {
+                    if e.evidence == "dma_write" {
+                        let name = self
+                            .cart
+                            .register(e.target)
+                            .unwrap_or_else(|| format!("0x{:04X}", e.target));
+                        notes.insert(format!("DMA destination {name}"));
+                    } else if (self.cart.spc.is_some()
+                        || site
+                            .input
+                            .effective
+                            .is_some_and(|pc| pc & 0xffff == e.target))
+                        && matches!(e.evidence, "read" | "write" | "read_write")
+                        && let Some(name) = self.cart.register(e.target)
+                    {
+                        regs.insert(name);
+                    }
+                    continue;
+                }
+                if e.kind == "candidate" {
+                    site.problem.get_or_insert(e.evidence.into());
+                    continue;
+                }
+                if e.kind == "return" {
+                    returned = true;
+                    continue;
+                }
+                if !matches!(
+                    e.kind,
+                    "next" | "branch" | "resume" | "call" | "launch" | "sa1_launch" | "data"
+                ) {
+                    continue;
+                }
+                let Some((_, q)) = endpoints(&self.cart, e) else {
+                    if e.kind != "data" {
+                        site.problem.get_or_insert("unmapped successor".into());
+                    }
+                    continue;
+                };
+                let dest = pc(q);
+                match e.kind {
+                    "data" => {
+                        if site.input.effective == Some(e.target) {
+                            site.data_label = self.cart.review.names.get(&q).cloned();
+                        }
+                        continue;
+                    }
+                    "launch" | "sa1_launch" => {
+                        notes.insert(format!(
+                            "launch {} {}",
+                            if e.kind == "launch" {
+                                "Super FX"
+                            } else {
+                                "SA-1"
+                            },
+                            self.name(q)
+                        ));
+                        continue;
+                    }
+                    "call" => {
+                        call = true;
+                        targets.insert(dest);
+                        site.targets.insert(dest, self.name(q));
+                        continue;
+                    }
+                    "resume" if c.gsu.is_some() => {}
+                    "next" | "resume" => {
+                        site.delay |= e.evidence == "gsu_delay";
+                        if site.next.replace(dest).is_some_and(|v| v != dest) {
+                            site.problem = Some("multiple continuations".into());
+                        }
+                    }
+                    _ => {
+                        site.targets.insert(dest, self.name(q));
+                        leaders.insert(dest);
+                    }
+                }
+                if self.owner(q) == Some(start) && self.visible(q) {
+                    successors.push(dest);
+                } else {
+                    site.problem
+                        .get_or_insert("successor outside routine".into());
+                }
+            }
+            if regs.len() == 1 {
+                site.register = regs.pop_first();
+            }
+            site.notes = notes.into_iter().collect();
+            let size = usize::from(c.size);
+            let b = &self.rom[p..p + size];
+            let (text, flow) = if let Some(mode) = c.gsu {
+                let op =
+                    gsu::decode(b, mode).map_err(|_| anyhow::anyhow!("invalid Super FX state"))?;
+                (
+                    op.text(),
+                    if call {
+                        "call"
+                    } else if returned {
+                        "return"
+                    } else if op.code == 0 {
+                        "trap"
+                    } else if matches!(op.code, 6..=15 | 0x3c) {
+                        "conditional_branch"
+                    } else if site.delay {
+                        "branch"
+                    } else {
+                        "next"
+                    },
+                )
+            } else if self.cart.spc.is_some() {
+                let op = spc::decode(b, p as u16)
+                    .map_err(|_| anyhow::anyhow!("invalid SPC instruction"))?;
+                (
+                    op.text,
+                    if op.call {
+                        "call"
+                    } else if matches!(b[0], 0x6f | 0x7f) {
+                        "return"
+                    } else if matches!(b[0], 0x0f | 0xef | 0xff) {
+                        "trap"
+                    } else if matches!(b[0], 0x5f | 0x1f | 0x2f) {
+                        "branch"
+                    } else if op.target.is_some() {
+                        "conditional_branch"
+                    } else {
+                        "next"
+                    },
+                )
+            } else {
+                let op = cpu::decode(b, site.input.state)
+                    .map_err(|_| anyhow::anyhow!("unresolved instruction width at {address:#x}"))?;
+                (
+                    op.text(None),
+                    if op.is_call() {
+                        "call"
+                    } else if matches!(op.name, "rti" | "rts" | "rtl") {
+                        "return"
+                    } else if matches!(op.name, "stp" | "brk" | "cop") {
+                        "trap"
+                    } else if op.ends_block() {
+                        "branch"
+                    } else if op.addr == cpu::Addr::Rel {
+                        "conditional_branch"
+                    } else {
+                        "next"
+                    },
+                )
+            };
+            successors.sort_unstable();
+            successors.dedup();
+            if !matches!(flow, "return" | "trap") && successors.is_empty() {
+                site.problem.get_or_insert("unresolved successor".into());
+            }
+            if flow != "next" || site.problem.is_some() {
+                leaders.extend(successors.iter().copied());
+            }
+            records.push(InstructionRecord {
+                address,
+                size: size as u32,
+                bytes: RecordBytes::new(b),
+                text,
+                flow: flow.into(),
+                successors,
+                thumb_it: None,
+                jump_table: None,
+                go_call: None,
+                pe_import: None,
+                xbe_kernel_import: None,
+            });
+            sites.insert(address, site);
+        }
+        // A Super FX transfer always executes its slot before either exit.
+        if self.gsu {
+            let indices = records
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (r.address, i))
+                .collect::<BTreeMap<_, _>>();
+            for i in 0..records.len() {
+                let site = &sites[&records[i].address];
+                if !site.delay {
+                    continue;
+                }
+                let Some(slot) = site.next.filter(|slot| indices.contains_key(slot)) else {
+                    continue;
+                };
+                let j = indices[&slot];
+                let exits = std::mem::take(&mut records[i].successors);
+                records[i].successors.push(slot);
+                for exit in exits {
+                    if exit != slot {
+                        records[j].successors.push(exit);
+                    }
+                }
+                records[j].successors.sort_unstable();
+                records[j].successors.dedup();
+                let delay = sites.get_mut(&slot).unwrap();
+                if delay.problem.as_deref() == Some("unresolved successor") {
+                    delay.problem = None;
+                }
+            }
+        }
+        let mut blocks = Vec::<Block>::new();
+        let count = records.len();
+        for record in records {
+            let continue_block = blocks.last().is_some_and(|b| {
+                let last = b.instructions.last().unwrap();
+                !leaders.contains(&record.address)
+                    && last.flow == "next"
+                    && last.successors.as_slice() == [record.address]
+                    && last.address + u64::from(last.size) == record.address
+                    && b.instructions.len() < 128
+            });
+            if !continue_block {
+                blocks.push(Block {
+                    start: record.address,
+                    instructions: Vec::new(),
+                    successors: Successors::new(),
+                });
+            }
+            let block = blocks.last_mut().unwrap();
+            block.successors = record.successors.clone();
+            block.instructions.push(record);
+        }
+        let architecture = super::architecture(&self.cart, self.gsu, self.sa1);
+        let revision = self.cart.review.revision;
+        let graph = FunctionGraph {
+            schema_version: 2,
+            stage: "reachable_disassembly".into(),
+            format: "snes".into(),
+            architecture: architecture.into(),
+            arm_mode: None,
+            entry,
+            limits: Limits {
+                max_instructions: MAX_INSNS,
+                max_blocks: MAX_INSNS,
+            },
+            status: AnalysisStatus::Partial,
+            boundary_confidence: BoundaryConfidence::Inferred,
+            instruction_count: count,
+            blocks,
+            exception_cleanup: None,
+            call_targets: targets.into_iter().collect(),
+            warnings: vec![format!(
+                "SNES {architecture} profile {VERSION}, review revision {revision}. Boundaries are inferred."
+            )],
+        };
+        Ok((
+            graph,
+            Snapshot {
+                profile: VERSION,
+                revision,
+                style,
+                sites,
+            },
+        ))
+    }
+
+    pub(crate) fn quick(
+        &self,
+        root: &Path,
+        subject: &Subject,
+        style: Style,
+    ) -> Result<Option<(Value, QuickDecompilation)>> {
+        let Some(start) = (match subject {
+            Subject::Address(a) => self.offset(*a).and_then(|i| self.owner(i)),
+            Subject::Name(n) => self
+                .entries()
+                .find(|&p| self.name(p) == *n || label(p) == *n),
+        })
+        .filter(|&i| self.visible(i)) else {
+            return Ok(None);
+        };
+        let (graph, snapshot) = self.routine(start, style)?;
+        let entry = graph.entry;
+        let saved = store::save_snes_function(root, &self.id, &graph, &snapshot)
+            .context("saving SNES routine")?;
+        let pin = compile(root, &self.id, &saved.artifact_id, &graph, &snapshot)?;
+        let page = decomp_store::read_decompilation_page(
+            root,
+            &self.id,
+            entry,
+            &pin.artifact_id,
+            0,
+            decomp_store::MAX_DECOMPILATION_PAGE_LINES,
+        )?;
+        let mut row = self.row(start);
+        row["snes_style"] = serde_json::json!(style);
+        row["snes_profile"] = serde_json::json!(VERSION);
+        row["revision"] = serde_json::json!(snapshot.revision);
+        Ok(Some((
+            row,
+            QuickDecompilation {
+                binary_id: self.id.clone(),
+                address: entry,
+                graph: QuickGraph {
+                    artifact_id: saved.artifact_id,
+                    status: saved.status,
+                    analyzer_version: saved.analyzer_version,
+                    instruction_count: saved.instruction_count,
+                    block_count: saved.block_count,
+                    cached: false,
+                    unapplied_relocations: None,
+                    unread_imports: None,
+                },
+                decompilation: page,
+                decompilation_cached: false,
+                next: "read_decompilation",
+            },
+        )))
+    }
+}
+
+pub fn replay(
+    root: &Path,
+    id: &str,
+    pin: &str,
+    graph: &FunctionGraph,
+) -> Result<Option<SavedDecompilation>> {
+    if graph.format != "snes" {
+        return Ok(None);
+    }
+    let Some(snapshot) = store::snes_snapshot(root, id, graph.entry, pin)? else {
+        return Ok(None);
+    };
+    Ok(Some(compile(root, id, pin, graph, &snapshot)?))
+}
+
+fn compile(
+    root: &Path,
+    id: &str,
+    pin: &str,
+    g: &FunctionGraph,
+    s: &Snapshot,
+) -> Result<SavedDecompilation> {
+    ensure!(
+        s.profile == VERSION
+            && s.sites.len() == g.instruction_count
+            && (1..=MAX_INSNS).contains(&s.sites.len())
+            && g.blocks.iter().map(|b| b.instructions.len()).sum::<usize>() == g.instruction_count
+            && s.sites.contains_key(&g.entry),
+        "invalid SNES graph context"
+    );
+    let mut ir = FunctionIr {
+        schema_version: ir::IR_SCHEMA_VERSION,
+        source_schema_version: g.schema_version,
+        entry: g.entry,
+        status: g.status,
+        boundary_confidence: g.boundary_confidence,
+        blocks: vec![],
+        exact_count: 0,
+        partial_count: 0,
+        opaque_count: 0,
+        lift_coverage: vec![],
+    };
+    let mut statements = BTreeMap::new();
+    for block in &g.blocks {
+        let mut instructions = vec![];
+        for record in &block.instructions {
+            let site = s
+                .sites
+                .get(&record.address)
+                .context("missing processor state")?;
+            ensure!(
+                record.size > 0
+                    && record.size <= 4
+                    && record.bytes.byte_len() == record.size as usize
+                    && site.name.len() <= 64
+                    && site.targets.len() <= 256
+                    && site
+                        .fx
+                        .is_none_or(|m| m.alt < 4 && m.source < 16 && m.dest < 16),
+                "invalid SNES instruction context"
+            );
+            let op = match g.architecture.as_str() {
+                "65c816" | "sa1" => effects::cpu(record, site),
+                "superfx" => special::fx(record, site),
+                "spc700" => special::spc(record, site),
+                _ => anyhow::bail!("unknown SNES processor"),
+            }?;
+            match op.ir.status {
+                LiftStatus::Exact => ir.exact_count += 1,
+                LiftStatus::Partial => ir.partial_count += 1,
+                LiftStatus::Opaque => ir.opaque_count += 1,
+            }
+            instructions.push(op.ir);
+            statements.insert(record.address, op.statement);
+        }
+        ir.blocks.push(ir::IrBlock {
+            start: block.start,
+            successors: block.successors.to_vec(),
+            instructions,
+        });
+    }
+    let ssa = ssa::build_ssa(&ir);
+    let (doc, origins) = render::render(g, s, &ir, &ssa, statements)?;
+    decomp_store::save_snes(root, id, pin, &ir, &ssa, &doc, &origins)
+}
+
+// Historical graph pins lack machine state. Only infer immediate widths
+// that the original instruction bytes establish independently.
 pub(crate) fn lift(record: &InstructionRecord) -> ir::InstructionIr {
     use ir::{Effect, LiftStatus, Location, RegisterSlice};
     let mut out = ir::opaque(record, "unmodeled 65C816 effects");
@@ -53,296 +570,165 @@ pub(crate) fn lift(record: &InstructionRecord) -> ir::InstructionIr {
     out
 }
 
-fn statement(op: Op, target: Option<String>, register: Option<&str>) -> Option<String> {
-    let n = op.name;
-    let immediate = matches!(op.addr, Addr::ImmM | Addr::ImmX);
-    let source = if immediate {
-        Some(format!("0x{:X}", op.value))
-    } else {
-        register.map(|r| format!("read({r})"))
-    };
-    let dest = match n {
-        "ldx" | "stx" | "cpx" => "X",
-        "ldy" | "sty" | "cpy" => "Y",
-        "stz" => "0",
-        _ => "A",
-    };
-    Some(match n {
-        "lda" | "ldx" | "ldy" if immediate => format!("{dest}{} = {};", 8 * (op.len - 1), source?),
-        "lda" | "ldx" | "ldy" => format!("{dest} = {};", source?),
-        "sta" | "stx" | "sty" | "stz" => format!("write({}, {dest});", register?),
-        "and" | "ora" | "eor" => format!(
-            "A {}= {};",
-            match n {
-                "and" => "&",
-                "ora" => "|",
-                _ => "^",
-            },
-            source?
-        ),
-        "cmp" | "cpx" | "cpy" => format!("compare({dest}, {});", source?),
-        "sep" | "rep" => format!(
-            "P {} 0x{:02X};",
-            if n == "sep" { "|=" } else { "&= ~" },
-            op.value
-        ),
-        "clc" => "C = 0;".into(),
-        "sec" => "C = 1;".into(),
-        "xce" => "swap(C, E);".into(),
-        "jsr" | "jsl" => format!("{}();", target?),
-        "rts" | "rtl" => "return;".into(),
-        "bra" | "brl" | "jmp" | "jml" => format!("goto {};", target?),
-        "nop" => "/* nop */".into(),
-        _ if op.addr == Addr::Rel => format!(
-            "if ({}) goto {};",
-            match n {
-                "beq" => "Z",
-                "bne" => "!Z",
-                "bcs" => "C",
-                "bcc" => "!C",
-                "bmi" => "N",
-                "bpl" => "!N",
-                "bvs" => "V",
-                "bvc" => "!V",
-                _ => return None,
-            },
-            target?
-        ),
-        _ => return None,
-    })
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{BinaryOp, Effect, Location, MipsPredicate, SelectCondition, Value};
 
-impl Index {
-    pub(crate) fn quick(
-        &self,
-        root: &Path,
-        subject: &Subject,
-    ) -> Result<Option<(Value, QuickDecompilation)>> {
-        if self.gsu || self.cart.spc.is_some() {
-            return Ok(None);
+    fn record(bytes: &[u8]) -> InstructionRecord {
+        InstructionRecord {
+            address: 0x8000,
+            size: bytes.len() as u32,
+            bytes: RecordBytes::new(bytes),
+            text: "synthetic".into(),
+            flow: "next".into(),
+            successors: Successors::new(),
+            thumb_it: None,
+            jump_table: None,
+            go_call: None,
+            pe_import: None,
+            xbe_kernel_import: None,
         }
-        let Some(start) = (match subject {
-            Subject::Address(a) => self.offset(*a).and_then(|i| self.owner(i)),
-            Subject::Name(n) => self
-                .entries()
-                .find(|&p| self.name(p) == *n || label(p) == *n),
-        })
-        .filter(|&i| self.visible(i)) else {
-            return Ok(None);
-        };
-        let pc = |p| u64::from(self.cart.canonical(p));
-        let entry = pc(start);
-        let mut graph = FunctionGraph {
-            schema_version: 2,
-            stage: "reachable_disassembly".into(),
-            format: "snes".into(),
-            architecture: "65c816".into(),
-            arm_mode: None,
-            entry,
-            limits: Limits {
-                max_instructions: 4096,
-                max_blocks: 4096,
-            },
-            status: AnalysisStatus::Partial,
-            boundary_confidence: BoundaryConfidence::Inferred,
-            instruction_count: 0,
-            blocks: vec![],
-            exception_cleanup: None,
-            call_targets: vec![],
-            warnings: vec![format!(
-                "SNES review revision {}. Processor flags and memory effects are incomplete.",
-                self.cart.review.revision
-            )],
-        };
-        let mut outgoing = BTreeMap::<usize, Vec<_>>::new();
-        for e in &self.code.edges {
-            if !e.evidence.starts_with("gsu")
-                && let Some(p) = self.cart.offset(e.source)
-                && self.owner(p) == Some(start)
-            {
-                outgoing.entry(p).or_default().push(e);
+    }
+
+    #[test]
+    fn snes_lifts_all_opcode_slots_or_reports_gaps() {
+        for code in 0..=255u8 {
+            let b = [code, 0x84, 0x12, 0x7e];
+            let mut site = Site::default();
+            site.input.decimal = Some(false);
+            site.input.db = Some(0);
+            for mx in [0, 16, 32, 48] {
+                site.input.state = cpu::State::observed(false, mx);
+                let op = cpu::decode(&b, site.input.state).unwrap();
+                let lifted = effects::cpu(&record(&b[..op.len]), &site).unwrap();
+                assert!(
+                    !lifted.statement.code.is_empty() && !lifted.statement.opaque,
+                    "{code:02x} {mx}"
+                );
+                assert!(
+                    op.name == "nop" || !lifted.ir.effects.is_empty(),
+                    "{code:02x}"
+                );
             }
-        }
-        let mut lines = Vec::new();
-        let mut gaps = vec![Unknown {
-            address: Some(entry),
-            reason: graph.warnings[0].clone(),
-            code: None,
-        }];
-        let mut opaque = 0;
-        let mut omitted = 0;
-        let mut positions = self
-            .owners
-            .iter()
-            .filter_map(|(&p, &f)| (f == Some(start)).then_some(p))
-            .collect::<Vec<_>>();
-        ensure!(
-            positions.len() <= 4096,
-            "routine exceeds the 4096 instruction limit"
-        );
-        positions.sort_by_key(|&p| (p != start, p));
-        for p in positions {
-            let c = self.code.cells[p];
-            let address = pc(p);
-            let op = cpu::decode(&self.rom[p..], c.state)
-                .map_err(|_| anyhow::anyhow!("lost CPU width"))?;
-            let bytes = RecordBytes::new(&self.rom[p..p + op.len]);
-            let edges = outgoing.remove(&p).unwrap_or_default();
-            let mut successors = Successors::new();
-            let mut targets = std::collections::BTreeSet::new();
-            let mut regs = std::collections::BTreeSet::new();
-            let mut missing = false;
-            for e in edges {
-                if e.kind == "hardware"
-                    && matches!(e.evidence, "write" | "read")
-                    && let Some(reg) = crate::snes::hardware::name(e.target)
-                {
-                    regs.insert(reg);
-                }
-                if !matches!(e.kind, "branch" | "next" | "resume" | "call") {
-                    continue;
-                }
-                let Some((_, q)) = endpoints(&self.cart, e) else {
-                    missing = true;
-                    continue;
+            let op = spc::decode(&b, 0x8000).unwrap();
+            let lifted = special::spc(&record(&b[..op.len]), &site).unwrap();
+            assert!(!lifted.statement.code.is_empty());
+            for alt in 0..4 {
+                let mode = gsu::Mode {
+                    alt,
+                    ..Default::default()
                 };
-                if matches!(e.kind, "branch" | "call") {
-                    targets.insert(self.name(q));
-                }
-                if e.kind == "call" {
-                    graph.call_targets.push(pc(q));
-                } else if self.owner(q) == Some(start) {
-                    successors.push(pc(q));
-                } else {
-                    missing = true;
-                }
+                site.fx = Some(mode);
+                let op = gsu::decode(&b, mode).unwrap();
+                let lifted = special::fx(&record(&b[..op.len]), &site).unwrap();
+                assert!(!lifted.statement.code.is_empty());
             }
-            successors.sort_unstable();
-            successors.dedup();
-            let target = if targets.len() == 1 {
-                targets.pop_first()
-            } else {
-                None
-            };
-            let reg = if regs.len() == 1 {
-                regs.pop_first()
-            } else {
-                None
-            };
-            let flow = if op.is_call() {
-                "call"
-            } else if matches!(op.name, "rts" | "rtl" | "rti") {
-                "return"
-            } else if op.ends_block() {
-                "jump"
-            } else if op.addr == Addr::Rel {
-                "conditional_branch"
-            } else {
-                "next"
-            };
-            let gap = c.issue.or_else(|| {
-                (missing || successors.is_empty() && flow != "return")
-                    .then_some("unresolved successor")
-            });
-            let mut code = statement(op, target, reg.as_deref()).unwrap_or_else(|| {
-                opaque += 1;
-                format!("/* unmodeled: {} */", op.text(None))
-            });
-            if let Some(reason) = gap {
-                code.push_str(&format!(" /* gap: {reason} */"));
-            }
-            if (gap.is_some() || code.starts_with("/* unmodeled")) && gaps.len() >= 1024 {
-                omitted += 1;
-            }
-            if (gap.is_some() || code.starts_with("/* unmodeled")) && gaps.len() < 1024 {
-                gaps.push(Unknown {
-                    address: Some(address),
-                    reason: code.clone(),
-                    code: None,
-                });
-            }
-            if p == start {
-                code = format!("/* partial: flags and memory effects may be omitted */ {code}");
-            }
-            let text = format!("{}: {code}", self.name(p));
-            lines.push(SourceLine {
-                text,
-                source: Some(SourceSpan {
-                    address,
-                    size: op.len as u32,
-                    bytes: bytes.to_string(),
-                }),
-                call_sites: vec![],
-                stack_accesses: vec![],
-                tokens: vec![],
-            });
-            let record = InstructionRecord {
-                address,
-                size: op.len as u32,
-                bytes,
-                text: format!("{} ; {}", op.text(None), c.state.mode()),
-                flow: flow.into(),
-                successors: successors.clone(),
-                thumb_it: None,
-                jump_table: None,
-                go_call: None,
-                pe_import: None,
-                xbe_kernel_import: None,
-            };
-            graph.blocks.push(Block {
-                start: address,
-                instructions: vec![record],
-                successors,
-            });
         }
-        graph.instruction_count = graph.blocks.len();
-        graph.call_targets.sort_unstable();
-        graph.call_targets.dedup();
-        let saved = store::save_function(root, &self.id, &graph).context("saving SNES routine")?;
-        let ir = ir::lift_function(&graph);
-        let ssa = ssa::build_ssa(&ir);
-        let mut doc = decompile::render(&ir, &ssa);
-        doc.status = DecompilationStatus::Partial;
-        doc.coverage = decompile::Coverage {
-            blocks: lines.len(),
-            recorded_instructions: lines.len(),
-            rendered_instructions: lines.len(),
-            rendered_partial: lines.len() - opaque,
-            rendered_opaque: opaque,
-            ..Default::default()
-        };
-        doc.lines = lines;
-        doc.unknowns = gaps;
-        doc.omitted_unknowns = omitted;
-        let pin =
-            decomp_store::save_decompilation(root, &self.id, &saved.artifact_id, &ir, &ssa, &doc)?;
-        let page = decomp_store::read_decompilation_page(
-            root,
-            &self.id,
-            entry,
-            &pin.artifact_id,
-            0,
-            decomp_store::MAX_DECOMPILATION_PAGE_LINES,
-        )?;
-        Ok(Some((
-            self.row(start),
-            QuickDecompilation {
-                binary_id: self.id.clone(),
-                address: entry,
-                graph: QuickGraph {
-                    artifact_id: saved.artifact_id,
-                    status: saved.status,
-                    analyzer_version: saved.analyzer_version,
-                    instruction_count: saved.instruction_count,
-                    block_count: saved.block_count,
-                    cached: false,
-                    unapplied_relocations: None,
-                    unread_imports: None,
+    }
+
+    fn eval(v: &Value, a: u64, c: u64) -> u64 {
+        let get = |v| eval(v, a, c);
+        match v {
+            Value::Constant { value, .. } => *value,
+            Value::Read { location } => match &**location {
+                Location::Register { slice } => match slice.root.as_str() {
+                    "A" => a,
+                    "C" => c,
+                    _ => unreachable!(),
                 },
-                decompilation: page,
-                decompilation_cached: false,
-                next: "read_decompilation",
+                _ => unreachable!(),
             },
-        )))
+            Value::Extend { value, .. } => get(value),
+            Value::Binary {
+                op,
+                left,
+                right,
+                bits,
+            } => {
+                let (x, y) = (get(left), get(right));
+                let n = match op {
+                    BinaryOp::Add => x + y,
+                    BinaryOp::And => x & y,
+                    BinaryOp::Xor => x ^ y,
+                    _ => unreachable!(),
+                };
+                n & ((1u64 << bits) - 1)
+            }
+            Value::Select {
+                condition:
+                    SelectCondition::Compare {
+                        predicate,
+                        operands,
+                    },
+                when_true,
+                when_false,
+                ..
+            } => {
+                let same = get(&operands[0]) == get(&operands[1]);
+                get(if same == matches!(predicate, MipsPredicate::Eq) {
+                    when_true
+                } else {
+                    when_false
+                })
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn snes_binary_adc_sbc_flags_match_signed_and_unsigned_results() {
+        for bits in [8, 16] {
+            let mut site = Site::default();
+            site.input.decimal = Some(false);
+            site.input.state = cpu::State::observed(false, if bits == 8 { 32 } else { 0 });
+            let sign = 1i64 << (bits - 1);
+            let values = [0, 1, sign - 1, sign, sign + 1, 2 * sign - 1];
+            let signed = |x: i64| if x >= sign { x - 2 * sign } else { x };
+            for op in [0x69, 0xe9] {
+                for b in values {
+                    let bytes = [op, b as u8, (b >> 8) as u8];
+                    let lifted = effects::cpu(&record(&bytes[..1 + bits / 8]), &site).unwrap();
+                    assert_eq!(lifted.ir.effects.len(), 5);
+                    for a in values {
+                        for c in [0, 1] {
+                            let calc = |x, y| if op == 0x69 { x + y + c } else { x - y + c - 1 };
+                            let result = calc(a, b);
+                            let low = result & (sign * 2 - 1);
+                            let overflow = !(-sign..sign).contains(&calc(signed(a), signed(b)));
+                            for effect in &lifted.ir.effects {
+                                let Effect::Write {
+                                    destination: Location::Register { slice },
+                                    value,
+                                    ..
+                                } = effect
+                                else {
+                                    panic!()
+                                };
+                                let expected = match slice.root.as_str() {
+                                    "A" => low as u64,
+                                    "N" => (low >= sign) as u64,
+                                    "Z" => (low == 0) as u64,
+                                    "C" => {
+                                        (if op == 0x69 {
+                                            result >= sign * 2
+                                        } else {
+                                            result >= 0
+                                        }) as u64
+                                    }
+                                    "V" => overflow as u64,
+                                    _ => unreachable!(),
+                                };
+                                assert_eq!(
+                                    eval(value, a as u64, c as u64),
+                                    expected,
+                                    "{op:X} {bits} {a} {b} {c} {slice:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

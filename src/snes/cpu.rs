@@ -2,12 +2,12 @@
 //! on the state *before* the instruction, even at a branch destination.
 use anyhow::{Result, bail, ensure};
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct State {
     pub(super) e: Option<bool>,
     pub(super) m: Option<bool>,
     pub(super) x: Option<bool>,
-    c: Option<bool>,
+    pub(super) c: Option<bool>,
 }
 
 impl State {

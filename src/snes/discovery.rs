@@ -41,7 +41,39 @@ pub(super) struct Edge {
     pub evidence: &'static str,
 }
 
+// The same bytes can be reached with different banks or widths, even
+// when the instruction length agrees. Only keep facts common to every visit.
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Inputs {
+    pub state: State,
+    pub db: Option<u8>,
+    pub dp: Option<u16>,
+    pub decimal: Option<bool>,
+    pub stack_bytes: Option<u8>,
+    pub effective: Option<u32>,
+}
+impl Inputs {
+    fn meet(&mut self, other: Self) {
+        self.state.merge(other.state);
+        if self.db != other.db {
+            self.db = None;
+        }
+        if self.dp != other.dp {
+            self.dp = None;
+        }
+        if self.decimal != other.decimal {
+            self.decimal = None;
+        }
+        if self.stack_bytes != other.stack_bytes {
+            self.stack_bytes = None;
+        }
+        if self.effective != other.effective {
+            self.effective = None;
+        }
+    }
+}
 pub(super) struct Discovery {
+    pub inputs: std::collections::BTreeMap<usize, Inputs>,
     pub edges: BTreeSet<Edge>,
     pub cells: Vec<Cell>,
     pub limited: bool,
@@ -97,6 +129,7 @@ pub(super) fn discover(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Re
 }
 
 fn walk(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Result<Discovery> {
+    let mut inputs = std::collections::BTreeMap::<usize, Inputs>::new();
     let mut cells = vec![Cell::default(); rom.len()];
     let successors = if let Some(path) = trace {
         trace::apply(path, cart, rom, &mut cells)?
@@ -197,6 +230,7 @@ fn walk(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Result<Discovery>
     {
         if budget == 0 {
             return Ok(Discovery {
+                inputs,
                 cells,
                 edges,
                 limited: true,
@@ -282,6 +316,18 @@ fn walk(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Result<Discovery>
             }
         }
 
+        let input = Inputs {
+            state,
+            db: facts.db,
+            dp: facts.dp,
+            decimal: facts.decimal,
+            stack_bytes: facts.stack_bytes(),
+            effective: facts.address(op),
+        };
+        inputs
+            .entry(pos)
+            .and_modify(|old| old.meet(input))
+            .or_insert(input);
         let sa1 = cart.mapper == "sa1";
         let held = facts
             .io
@@ -511,6 +557,7 @@ fn walk(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Result<Discovery>
         }
     }
     Ok(Discovery {
+        inputs,
         cells,
         edges,
         limited: false,

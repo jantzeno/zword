@@ -189,6 +189,8 @@ impl CachedLine {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Manifest {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    snes_origins: bool,
     store_version: u32,
     analyzer_version: String,
     #[serde(default, with = "profile::id_serde")]
@@ -540,6 +542,39 @@ pub fn save_decompilation(
     published.finish()
 }
 
+pub(crate) fn save_snes(
+    root: &Path,
+    binary_id: &str,
+    graph_artifact_id: &str,
+    ir: &FunctionIr,
+    ssa: &FunctionSsa,
+    decomp: &Decompilation,
+    origins: &crate::decompile::provenance::Provenance,
+) -> Result<SavedDecompilation> {
+    #[derive(Serialize)]
+    struct Document<'a> {
+        #[serde(flatten)]
+        ssa: &'a FunctionSsa,
+        snes_origins: &'a crate::decompile::provenance::Provenance,
+    }
+    let document = Document {
+        ssa,
+        snes_origins: origins,
+    };
+    let staged = stage_with_document(
+        root,
+        binary_id,
+        graph_artifact_id,
+        ir,
+        ssa,
+        decomp,
+        (&document, true),
+    )?;
+    let published = staged.publish_pack(root)?;
+    sync_directory(&published.directory)?;
+    published.finish()
+}
+
 pub(crate) struct StagedDecompilation {
     temporary: TempFile,
     publication: PublishedDecompilation,
@@ -779,6 +814,7 @@ fn with_output_parts<T>(
             },
             ir,
             ssa_document: ssa,
+            snes_origins: false,
             ssa: header,
             decomp,
             hir: if output.profile.is_legacy() {
@@ -796,6 +832,7 @@ fn with_output_parts<T>(
                 semantic_profile,
                 ir,
                 ssa_document: &output.provenance,
+                snes_origins: false,
                 ssa: header,
                 decomp,
                 hir,
@@ -809,6 +846,7 @@ fn with_output_parts<T>(
             semantic_profile,
             ir,
             ssa_document: ssa.as_ref(),
+            snes_origins: false,
             ssa: header,
             decomp,
             hir,
@@ -828,6 +866,25 @@ pub(crate) fn stage_decompilation(
     ssa: &FunctionSsa,
     decomp: &Decompilation,
 ) -> Result<StagedDecompilation> {
+    stage_with_document(
+        root,
+        binary_id,
+        graph_artifact_id,
+        ir,
+        ssa,
+        decomp,
+        (ssa, false),
+    )
+}
+fn stage_with_document<S: Serialize>(
+    root: &Path,
+    binary_id: &str,
+    graph_artifact_id: &str,
+    ir: &FunctionIr,
+    ssa: &FunctionSsa,
+    decomp: &Decompilation,
+    (document, snes_origins): (&S, bool),
+) -> Result<StagedDecompilation> {
     let header = SsaHeader {
         entry: ssa.entry,
         source_schema_version: ssa.source_schema_version,
@@ -837,7 +894,8 @@ pub(crate) fn stage_decompilation(
     let parts = SemanticParts {
         semantic_profile: semantic_profile_for_ir(ir.schema_version),
         ir,
-        ssa_document: ssa,
+        ssa_document: document,
+        snes_origins,
         ssa: header,
         decomp,
         hir: None,
@@ -855,6 +913,7 @@ pub(crate) struct SemanticParts<'a, S: Serialize + ?Sized> {
     semantic_profile: ProfileId,
     ir: &'a FunctionIr,
     ssa_document: &'a S,
+    snes_origins: bool,
     ssa: SsaHeader,
     decomp: &'a Decompilation,
     hir: Option<&'a hir::Function>,
@@ -1114,6 +1173,7 @@ fn encode_decompilation<S: Serialize + ?Sized>(
         semantic_profile,
         ir,
         ssa_document,
+        snes_origins,
         ssa,
         decomp,
         hir,
@@ -1253,6 +1313,7 @@ fn encode_decompilation<S: Serialize + ?Sized>(
     };
     let documents_sha256 = documents.map(DerivedDocuments::finish);
     let manifest = Manifest {
+        snes_origins: *snes_origins,
         store_version: STORE_VERSION,
         analyzer_version: ANALYZER_VERSION.to_owned(),
         semantic_profile,
@@ -2475,8 +2536,9 @@ pub(crate) fn read_provenance_for_evidence(
     let Some(profile) = profile::profile(manifest.semantic_profile) else {
         return Ok(None);
     };
-    if !profile.passes.contains(profile::PassSet::EMIT)
-        || manifest.ssa_schema_version != profile.ssa_schema
+    if !manifest.snes_origins
+        && (!profile.passes.contains(profile::PassSet::EMIT)
+            || manifest.ssa_schema_version != profile.ssa_schema)
         || manifest.ssa.bytes > max_bytes
     {
         return Ok(None);
@@ -2502,10 +2564,15 @@ pub(crate) fn read_provenance_for_evidence(
     };
     // A native profile may fall back before emission and store ordinary SSA
     // under the same slot. Its verified JSON then has no origin table.
-    let Ok(provenance) =
+    #[derive(Deserialize)]
+    struct SnesDocument {
+        snes_origins: Box<crate::decompile::provenance::Provenance>,
+    }
+    let provenance = if manifest.snes_origins {
+        Some(serde_json::from_slice::<SnesDocument>(&bytes)?.snes_origins)
+    } else {
         serde_json::from_slice::<Option<Box<crate::decompile::provenance::Provenance>>>(&bytes)
-    else {
-        return Ok(None);
+            .unwrap_or(None)
     };
     if let Some(provenance) = provenance.as_ref() {
         ensure!(
