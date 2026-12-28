@@ -23,7 +23,7 @@ mod effects;
 mod render;
 mod special;
 
-const VERSION: u8 = 3;
+const VERSION: u8 = 4;
 const MAX_INSNS: usize = 4096;
 
 #[derive(Clone, Copy, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -68,6 +68,8 @@ struct Site {
     comment: Option<String>,
     register: Option<String>,
     data_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    indexed: Option<(u32, String)>,
     targets: BTreeMap<u64, String>,
     next: Option<u64>,
     problem: Option<String>,
@@ -263,7 +265,14 @@ impl Index {
                 match e.kind {
                     "data" => {
                         if site.input.effective == Some(e.target) {
-                            site.data_label = self.cart.review.names.get(&q).cloned();
+                            site.data_label = Some(
+                                self.cart
+                                    .review
+                                    .names
+                                    .get(&q)
+                                    .cloned()
+                                    .unwrap_or_else(|| format!("data_{q:06X}")),
+                            );
                         }
                         continue;
                     }
@@ -354,6 +363,27 @@ impl Index {
             } else {
                 let op = cpu::decode(b, site.input.state)
                     .map_err(|_| anyhow::anyhow!("unresolved instruction width at {address:#x}"))?;
+                let base = match op.addr {
+                    cpu::Addr::Ax | cpu::Addr::Ay => {
+                        site.input.db.map(|bank| (u32::from(bank) << 16) | op.value)
+                    }
+                    cpu::Addr::FarX => Some(op.value),
+                    _ => None,
+                };
+                if let Some(pc) = base
+                    && let Some(q) = self.cart.offset(pc)
+                    && self.code.cells[q].size == 0
+                {
+                    site.indexed = Some((
+                        pc,
+                        self.cart
+                            .review
+                            .names
+                            .get(&q)
+                            .cloned()
+                            .unwrap_or_else(|| format!("data_{q:06X}")),
+                    ));
+                }
                 (
                     op.text(None),
                     if op.is_call() {

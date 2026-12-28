@@ -18,8 +18,8 @@ struct Row<'a> {
     origin: u32,
     control_origin: u32,
     source: &'a InstructionRecord,
-    before: Option<&'static str>,
-    close: bool,
+    before: Option<String>,
+    close: usize,
     indent: usize,
     structured_edge: bool,
 }
@@ -57,10 +57,14 @@ fn structure(rows: &mut [Row], ssa: &FunctionSsa, pool: &mut OriginTable, covera
         .collect::<Vec<_>>();
     let target = |row: &Row| row.site.single().and_then(|(pc, _)| pos.get(&pc).copied());
     let mut incoming = vec![0; rows.len()];
-    for row in rows.iter() {
+    let mut pred = vec![vec![]; rows.len()];
+    let mut succ = pred.clone();
+    for (at, row) in rows.iter().enumerate() {
         for pc in &row.rec.successors {
             if let Some(&i) = pos.get(pc) {
                 incoming[i] += 1;
+                pred[i].push(at as u32);
+                succ[at].push(i as u32);
             }
         }
     }
@@ -69,9 +73,9 @@ fn structure(rows: &mut [Row], ssa: &FunctionSsa, pool: &mut OriginTable, covera
         rows.get(i + 1)
             .is_some_and(|next| rows[i].site.next == Some(next.rec.address))
     };
-    let mut used = 0;
+    let mut heads = (0..rows.len()).collect::<Vec<_>>();
     for i in 0..rows.len() {
-        if i < used || rows[i].site.problem.is_some() || rows[i].site.delay || !follows(rows, i) {
+        if rows[i].site.problem.is_some() || rows[i].site.delay || !follows(rows, i) {
             continue;
         }
         let Some(mut cond) = rows[i].stmt.condition.clone() else {
@@ -82,7 +86,7 @@ fn structure(rows: &mut [Row], ssa: &FunctionSsa, pool: &mut OriginTable, covera
             continue;
         }
         let mut head = i;
-        if i > used
+        if i > 0
             && incoming[i] == 1
             && follows(rows, i - 1)
             && rows[i - 1].site.comment.is_none()
@@ -122,68 +126,197 @@ fn structure(rows: &mut [Row], ssa: &FunctionSsa, pool: &mut OriginTable, covera
                 rows[i].stmt.code = format!("if ({cond}) goto {};", rows[j].site.name);
             }
         }
-        let straight = |k: usize| {
-            rows[k].rec.flow == "next" && rows[k].site.problem.is_none() && follows(rows, k)
-        };
-        let single = |range: std::ops::Range<usize>| {
-            range.clone().all(|k| incoming[k] == 1) && range.into_iter().all(straight)
-        };
-        if j < i && j >= used && straight(j) && single(j + 1..i) && incoming[i] == 1 {
-            rows[j].before = Some("do {");
-            for row in &mut rows[j..i] {
-                row.indent = 1;
+        rows[i].stmt.condition = Some(cond);
+        heads[i] = head;
+    }
+    let Ok(dom) = crate::decompile::dom::dominators(
+        &succ,
+        &pred,
+        0,
+        &mut crate::decompile::limits::Budget::new(1_000_000),
+    ) else {
+        return;
+    };
+    let safe = |rows: &[Row], first: usize, end: usize| {
+        (first..end).all(|n| {
+            let r = &rows[n];
+            r.site.problem.is_none()
+                && !r.site.delay
+                && !r.stmt.indirect
+                && dom.dominates(first as u32, n as u32)
+                && (n == first
+                    || pred[n]
+                        .iter()
+                        .all(|&p| (first..end).contains(&(p as usize))))
+                && (r.site.next.is_none() || follows(rows, n))
+        })
+    };
+    // Select outer intervals first. Crossing regions stay explicit.
+    let mut loops = vec![None; rows.len()];
+    for i in (0..rows.len()).rev() {
+        let Some(j) = target(&rows[i]) else { continue };
+        if j >= i
+            || rows[i].stmt.condition.is_none()
+            || !follows(rows, i)
+            || !safe(rows, j, i + 1)
+            || rows[j].before.is_some()
+            || loops[j] != loops[i]
+            || rows[i].indent >= 12
+        {
+            continue;
+        }
+        let cond = rows[i].stmt.condition.clone().unwrap();
+        let mut header = "do {".to_string();
+        let mut tail = format!("}} while ({cond});");
+        // A post-tested counter can be pre-tested only when the first
+        // iteration is guaranteed and the induction variable is untouched.
+        if j > 0
+            && i >= j + 3
+            && heads[i] == i - 1
+            && incoming[j] == 2
+            && follows(rows, j - 1)
+            && (j..i).all(|k| rows[k].rec.flow == "next" && follows(rows, k))
+            && [j - 1, i - 2, i - 1, i].iter().all(|&k| {
+                rows[k].site.comment.is_none()
+                    && rows[k].site.notes.is_empty()
+                    && rows[k].stmt.partial.is_none()
+                    && rows[k].site.problem.is_none()
+            })
+            && let Some((var, limit)) = rows[i - 1].stmt.comparison.clone()
+            && matches!(var.as_str(), "X8" | "X16" | "Y8" | "Y16")
+            && cond == format!("{var} < {limit}")
+            && limit.starts_with("0x")
+            && limit != "0x0"
+            && rows[j - 1].stmt.code == format!("{var} = 0x0;")
+            && rows[i - 2].rec.bytes.as_slice() == [if var.starts_with('X') { 0xe8 } else { 0xc8 }]
+            && (j..i - 2).all(|k| {
+                !rows[k].stmt.opaque
+                    && rows[k].site.input.state.x == rows[i - 1].site.input.state.x
+                    && matches!(
+                        rows[k].rec.bytes.as_slice()[0],
+                        0xa9 | 0xbd | 0xb9 | 0xbf | 0x8d | 0x8f | 0x99 | 0x9d | 0xea | 0xad | 0xaf
+                    )
+            })
+            && rows[j - 1].indent == rows[j].indent
+            && rows[j - 1].before.is_none()
+        {
+            header = format!("for ({var} = 0; {cond}; {var}++) {{");
+            tail = "}".into();
+            for k in [j - 1, i - 2] {
+                rows[i].origin = pool.union(rows[k].origin, rows[i].origin);
+                rows[k].stmt.code.clear();
             }
-            rows[i].stmt.code = format!("}} while ({cond});");
-            rows[i].structured_edge = true;
-            coverage.structured_loops += 1;
-            used = i + 1;
-        } else if j > i + 1 && single(i + 1..j - 1) && incoming[j - 1] == 1 {
-            let last = j - 1;
-            let mut end = j;
-            let mut keyword = "if";
-            if !straight(last) {
-                if rows[last].rec.flow != "branch"
-                    || rows[last].site.delay
-                    || rows[last].site.problem.is_some()
-                    || rows[last].site.comment.is_some()
-                {
-                    continue;
+            rows[j].origin = pool.union(rows[j].origin, rows[i].origin);
+        }
+        rows[j].before = Some(header);
+        for k in j..i {
+            rows[k].indent += 1;
+            loops[k] = Some((heads[i], i + 1));
+        }
+        rows[i].stmt.code = tail;
+        rows[i].structured_edge = true;
+        coverage.structured_loops += 1;
+    }
+    for i in 0..rows.len() {
+        if rows[i].structured_edge
+            || rows[i].site.delay
+            || rows[i].site.problem.is_some()
+            || rows[i].stmt.call
+        {
+            continue;
+        }
+        let Some(j) = target(&rows[i]) else { continue };
+        let cond = rows[i].stmt.condition.clone();
+        if let Some((start, end)) = loops[i]
+            && (j == start || j == end)
+        {
+            if rows[i].rec.flow == "branch" || cond.is_some() {
+                let prefix = cond.map(|c| format!("if ({c}) ")).unwrap_or_default();
+                rows[i].stmt.code =
+                    format!("{prefix}{};", if j == end { "break" } else { "continue" });
+                rows[i].structured_edge = true;
+                continue;
+            }
+        }
+        let Some(cond) = cond else { continue };
+        if j <= i + 1
+            || !follows(rows, i)
+            || !safe(rows, i, j)
+            || rows[i].indent >= 12
+            || rows[i + 1..j].iter().any(|r| r.indent < rows[i].indent)
+            || rows[j].indent > rows[i].indent
+            || loops[i] != loops[j]
+        {
+            continue;
+        }
+        let last = j - 1;
+        let mut end = j;
+        let mut keyword = "if";
+        let mut tail = false;
+        if rows[last].rec.flow == "branch"
+            && !rows[last].structured_edge
+            && rows[last].site.comment.is_none()
+            && let Some(dest) = target(&rows[last])
+        {
+            if dest == heads[i]
+                && !rows[i].stmt.code.is_empty()
+                && (dest == i || rows[dest].stmt.code.is_empty())
+            {
+                keyword = "while";
+                rows[last].stmt.code.clear();
+                for k in i + 1..last {
+                    if loops[k] == loops[i] {
+                        loops[k] = Some((dest, j));
+                    }
                 }
-                let Some(dest) = target(&rows[last]) else {
-                    continue;
-                };
-                if dest == head {
-                    keyword = "while";
-                    rows[last].stmt.code.clear();
-                } else if dest > j && single(j..dest) {
-                    rows[last].stmt.code = "} else {".into();
-
-                    end = dest;
-                } else {
-                    continue;
-                }
+                tail = true;
+            } else if dest > j
+                && safe(rows, i, dest)
+                && rows[j].indent == rows[i].indent
+                && loops[dest] == loops[i]
+                && rows[dest].indent <= rows[i].indent
+            {
+                rows[last].stmt.code = "} else {".into();
+                end = dest;
+                tail = true;
+            }
+            if tail {
                 rows[i].origin = pool.union(rows[i].origin, rows[last].origin);
             }
-            rows[i].stmt.code = format!("{keyword} ({}) {{", invert(&cond));
-            for row in &mut rows[i + 1..end] {
-                row.indent = 1;
-            }
-            if rows[last].rec.flow != "next" {
-                rows[last].indent = 0;
-                rows[last].structured_edge = true;
-            }
-            rows[end].close = true;
-            rows[i].structured_edge = true;
-            if keyword == "while" {
-                coverage.structured_loops += 1;
-            } else {
-                coverage.structured_diamonds += 1;
-            }
-            used = end;
+        }
+        let mut condition = invert(&cond);
+        if keyword == "if"
+            && i + 2 < last
+            && heads[i + 2] == i + 1
+            && target(&rows[i + 2]) == Some(j)
+            && incoming[i + 1] == 1
+            && rows[i + 2].site.comment.is_none()
+            && rows[i + 2].stmt.partial.is_none()
+            && rows[i + 2].stmt.symbol.is_none()
+            && let Some(other) = rows[i + 2].stmt.condition.as_deref()
+        {
+            condition = format!("{condition} && {}", invert(other));
+            rows[i].origin = pool.union(rows[i].origin, rows[i + 2].origin);
+            rows[i + 2].stmt.code.clear();
+            rows[i + 2].structured_edge = true;
+        }
+        rows[i].stmt.code = format!("{keyword} ({condition}) {{");
+        for row in &mut rows[i + 1..end] {
+            row.indent += 1;
+        }
+        if tail {
+            rows[last].indent -= 1;
+            rows[last].structured_edge = true;
+        }
+        rows[end].close += 1;
+        rows[i].structured_edge = true;
+        if keyword == "while" {
+            coverage.structured_loops += 1;
+        } else {
+            coverage.structured_diamonds += 1;
         }
     }
 }
-
 // Name only incoming registers actually read on the entry path. A narrow
 // write also reads its root in SSA and does not establish an argument.
 fn inputs(ssa: &FunctionSsa, rows: &[Row]) -> String {
@@ -368,7 +501,7 @@ pub(super) fn render(
             control_origin: origin,
             source: rec,
             before: None,
-            close: false,
+            close: 0,
             indent: 0,
             structured_edge: false,
         });
@@ -402,8 +535,14 @@ pub(super) fn render(
     for (i, row) in rows.iter().enumerate() {
         let site = row.site;
         let stmt = &row.stmt;
-        if row.close {
-            lines.push(line("    }".into(), row, TokenKind::Punct, None, false));
+        for depth in (1..=row.close).rev() {
+            lines.push(line(
+                format!("{}}}", "    ".repeat(row.indent + depth)),
+                row,
+                TokenKind::Punct,
+                None,
+                false,
+            ));
         }
         if structured && labels.contains(&row.rec.address) {
             lines.push(line(
@@ -414,9 +553,9 @@ pub(super) fn render(
                 false,
             ));
         }
-        if let Some(text) = row.before {
+        if let Some(text) = &row.before {
             lines.push(line(
-                format!("    {text}"),
+                format!("{}{text}", "    ".repeat(row.indent)),
                 row,
                 TokenKind::Keyword,
                 None,
@@ -428,7 +567,11 @@ pub(super) fn render(
         } else {
             "    ".repeat(row.indent + 1)
         };
-        let mut code = stmt.code.clone();
+        let mut code = if structured && stmt.opaque {
+            format!("/* {} */", row.rec.text)
+        } else {
+            stmt.code.clone()
+        };
         if structured && site.targets.len() > 1 && !site.delay {
             lines.push(line(
                 format!("{indent}switch (resolved_target()) {{"),
@@ -468,7 +611,11 @@ pub(super) fn render(
             code.push_str(&format!(" /* {note} */"));
         }
         if let Some(reason) = site.problem.as_deref().or(stmt.partial.as_deref()) {
-            code.push_str(&format!(" /* gap: {reason} */"));
+            if structured {
+                code.push_str(" /* gap */");
+            } else {
+                code.push_str(&format!(" /* gap: {reason} */"));
+            }
         } else if stmt.opaque {
             code.push_str(" /* gap */");
         }

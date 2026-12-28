@@ -698,6 +698,16 @@ fn snes_structured_branch_loop_and_instruction_view() {
             &[0xc9, 3, 0xd0, 4, 0xa2, 1, 0x80, 2, 0xa2, 2, 0x60][..],
             "if (A8 == 0x3) {",
         ),
+        (
+            &[
+                0xa2, 0, 0xbd, 0x20, 0x80, 0x8d, 0x18, 0x21, 0xe8, 0xe0, 4, 0x90, 0xf5, 0x60,
+            ],
+            "for (X8 = 0; X8 < 0x4; X8++) {",
+        ),
+        (
+            &[0xe0, 1, 0xd0, 6, 0xc9, 2, 0xd0, 2, 0xa0, 3, 0x60],
+            "if (X8 == 0x1 && A8 == 0x2) {",
+        ),
         (&[0xca, 0xd0, 0xfd, 0x60], "while (X8 != 0);"),
         (
             &[0xe0, 3, 0xb0, 3, 0xe8, 0x80, 0xf9, 0x60],
@@ -710,6 +720,12 @@ fn snes_structured_branch_loop_and_instruction_view() {
         let normal = cli(root, &["decompile", id, "0x8000", "--detail", "full"]);
         let text = normal["pseudocode"].as_str().unwrap();
         assert!(text.contains(expected), "{text}");
+        if bytes[0] == 0xa2 {
+            assert!(
+                text.contains("data_000020[X]") && text.contains("VMDATAL"),
+                "{text}"
+            );
+        }
         if bytes[0] == 0xc9 {
             assert!(text.contains("} else {"), "{text}");
             let proof = cli(
@@ -846,10 +862,29 @@ fn snes_native_stack_ram_and_ambiguous_state() {
         "read16(local_2",
         "write16(score, A16)",
         "pop16()",
-        "ambiguous register width",
+        "/* gap */",
     ] {
         assert!(code.contains(part), "{code}");
     }
+    assert!(!code.contains("ambiguous register width"));
+    let audit = cli(
+        root,
+        &[
+            "decompile",
+            id,
+            "0x8000",
+            "--snes-style",
+            "instruction",
+            "--detail",
+            "full",
+        ],
+    );
+    assert!(
+        audit["pseudocode"]
+            .as_str()
+            .unwrap()
+            .contains("ambiguous register width")
+    );
     let raw = cli(root, &["decompile", id, "0x8000", "--no-annotations"]);
     assert!(
         raw["pseudocode"]

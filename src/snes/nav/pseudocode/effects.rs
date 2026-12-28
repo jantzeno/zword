@@ -376,6 +376,14 @@ fn operand(op: Op, s: &Site, bits: u8) -> Operand {
         arg.symbol = Some((ram.into(), address.clone()));
         arg.volatile = pc & 0x400000 == 0 && (0x2000..0x6000).contains(&(pc & 0xffff));
     }
+    if let Some((base, name)) = &s.indexed
+        && !index.is_empty()
+        && s.register.is_none()
+        && !arg.volatile
+    {
+        arg.symbol = Some((u64::from(*base), name.clone()));
+        address = format!("{name}[{index}]");
+    }
     if let Some(name) = &s.register {
         arg.volatile = true;
         arg.symbol = None;
