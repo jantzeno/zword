@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; media-src 'self' file:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>SNES asset gallery</title>
+<style>
+:root{color-scheme:dark;font:16px/1.5 system-ui;background:#15181c;color:#edf0f5;--accent:#a6e1c6}
+body{margin:auto;max-width:88rem;padding:1.5rem} h1,h2,p{margin:.3em 0}
+header,nav,footer{display:flex;gap:1rem;align-items:center;flex-wrap:wrap}header{justify-content:space-between}
+nav{position:sticky;top:0;padding:1rem 0;background:#15181cf7;z-index:1}input,select{font:inherit;padding:.4rem;border:1px solid #666;border-radius:.35rem;background:#222930}
+a{color:var(--accent);text-underline-offset:.2em}a:focus-visible,button:focus-visible,input:focus-visible{outline:3px solid #ffc65b}
+main{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(21rem,100%),1fr));gap:1rem}
+article{border:1px solid #3b4148;background:#20252b;border-radius:.5rem;padding:1rem;overflow-wrap:anywhere;scroll-margin-top:12rem}article:target{border-color:var(--accent)}
+h2{font:600 1rem/1.5 monospace}small{color:#becbdb}p{font-size:.9rem}strong{color:#ffc65b}
+figure{margin:1rem 0;background:#101317;overflow:auto;max-height:24rem;min-height:5rem;display:grid;place-items:center}
+img{image-rendering:pixelated;width:100%;max-width:100%;max-height:18rem;object-fit:contain;height:auto;cursor:zoom-in}
+article:has(img.large){grid-column:1/-1}img.large{max-width:none;max-height:none;cursor:zoom-out;width:var(--zoom)}
+small{display:block;margin-bottom:.65rem}audio{width:100%}
+article:not([hidden]){display:flex;flex-direction:column}
+article footer{margin-top:auto;padding-top:1rem}
+article h2{color:#f6f8fc}article p{color:#ccd7e5}
+@media(max-width:560px){nav{position:static;gap:.6rem}body{padding:1rem}input,select{max-width:100%}h1{font-size:1.55rem}}footer{margin-top:1rem}
+</style>
+<header><h1>SNES assets</h1><div><a href="manifest.json">Manifest</a> · <a href="coverage.json">Coverage</a></div></header>
+<nav aria-label="Filter assets"><label>Search <input id="search" type="search" placeholder="Address, key, routine"></label>
+<label>Format <select id="kind"><option value="">All</option></select></label>
+<label>Evidence <select id="evidence"><option value="">All</option></select></label>
+<label>Zoom <select id="zoom"><option>2</option><option selected>4</option><option>8</option></select>×</label>
+<output aria-live="polite"></output></nav>
+<main>
+<!-- cards -->
+</main>
+<script>
+const cards=[...document.querySelectorAll('article')], field=id=>document.getElementById(id);
+function filter(){
+ const query=field('search').value.toLowerCase();
+ let count=0;
+ for(const card of cards){
+   card.hidden=!card.textContent.toLowerCase().includes(query)||['kind','evidence'].some(k=>field(k).value&&field(k).value!==card.dataset[k]);
+   if(!card.hidden)count++;
+ }
+ document.querySelector('output').textContent=count+' of '+cards.length;
+}
+for(const key of ['kind','evidence']){
+ for(const x of [...new Set(cards.map(c=>c.dataset[key]))].sort())field(key).add(new Option(x,x));
+ field(key).onchange=filter;
+}
+field('search').oninput=filter;
+function zoom(img){img.style.setProperty('--zoom',(img.naturalWidth*Number(field('zoom').value))+'px')}
+for(const img of document.images){
+ img.onclick=()=>{zoom(img);img.classList.toggle('large');img.setAttribute('aria-pressed',img.classList.contains('large'))};
+ img.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();img.click()}};
+}
+field('zoom').onchange=()=>document.querySelectorAll('img.large').forEach(zoom);
+for(const link of document.querySelectorAll('article a[href^="#"]')){
+ link.addEventListener('click',()=>{for(const id of ['search','kind','evidence'])field(id).value='';filter()});
+}
+filter();
+</script>
+</html>

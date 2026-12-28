@@ -893,3 +893,127 @@ fn snes_native_stack_ram_and_ambiguous_state() {
             .contains("write16(0x7E0010")
     );
 }
+
+#[test]
+fn snes_asset_capture_review_and_local_gallery() {
+    let tmp = Scratch::new("snes-assets");
+    let root = &tmp.0;
+    let mut b = vec![0u8; 128];
+    b[..4].copy_from_slice(&[0xad, 0x40, 0x80, 0x60]);
+    b[16] = 128;
+    b[32..40].copy_from_slice(&[0, 0, 31, 0, 224, 3, 0, 124]);
+    b[40..42].copy_from_slice(&[0, 64]);
+    b[42] = 1;
+    b[64..72].copy_from_slice(b"Example\0");
+    b[72..78].copy_from_slice(&[254, 7, 254, 2, 254, 0]);
+    let rom = snes(&b);
+    fs::write(root.join("rom"), &rom).unwrap();
+    let view = cli(root, &["snes-analyze", "rom"]);
+    let id = view["binary_id"].as_str().unwrap();
+    let fail = |args: &[&str]| {
+        assert!(
+            !Command::new(env!("CARGO_BIN_EXE_zword"))
+                .current_dir(root)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success(),
+            "{args:?}"
+        );
+    };
+    let mut capture = serde_json::json!({"version":1,"binary_id":view["parent_binary_id"],"events":[{"processor":"65c816","pc":32768,"offset":32,"length":8,"space":"cgram","target":0,"access":"transfer","bytes":"00001f00e003007c"}]});
+    fs::write(root.join("capture"), capture.to_string()).unwrap();
+    let captured = cli(root, &["snes-analyze", "rom", "--capture", "capture"]);
+    let other = captured["binary_id"].as_str().unwrap();
+    assert_ne!(id, other);
+    for (v, n) in [(id, 0), (other, 1)] {
+        assert_eq!(
+            cli(root, &["snes-assets", v, "--evidence", "observed"])["total"],
+            n
+        );
+    }
+    capture["events"][0]["offset"] = serde_json::json!(33);
+    fs::write(root.join("bad"), capture.to_string()).unwrap();
+    fail(&["snes-analyze", "rom", "--capture", "bad"]);
+    let candidate = cli(root, &["snes-assets", id, "--kind", "text"]);
+    assert_eq!(candidate["total"], 1, "{candidate}");
+    let reject =
+        serde_json::json!([{"key":"ignore","kind":"reject","asset":candidate["assets"][0]["key"]}]);
+    cli(root, &["snes-refine", id, "--edits", &reject.to_string()]);
+    assert_eq!(
+        cli(root, &["snes-assets", id, "--kind", "text"])["total"],
+        0
+    );
+    assert_eq!(
+        cli(
+            root,
+            &["snes-assets", id, "--kind", "text", "--revision", "0"]
+        )["total"],
+        1
+    );
+    let edits = r#"[
+    {"key":"tiles","kind":"asset","address":"8010","length":16,"format":"tiles2","params":{"palette":"cpu-colors"}},
+    {"key":"colors","kind":"asset","address":"8020","length":8,"format":"palette"},
+    {"key":"map","kind":"asset","address":"8028","length":2,"format":"tilemap","params":{"tiles":"cpu-tiles","palette":"cpu-colors","width":1}},
+    {"key":"sound","kind":"asset","address":"802a","length":9,"format":"brr"},
+    {"key":"msg","kind":"asset","address":"8040","length":8,"format":"text"},
+    {"key":"numbers","kind":"asset","address":"8048","length":6,"format":"table","params":{"compression":"byte_rle"}},
+    {"key":"shared","kind":"asset","address":"8020","length":4,"format":"raw"},
+    {"key":"overlap","kind":"asset","address":"8000","length":2,"format":"raw"},
+    {"key":"broken","kind":"asset","address":"8050","length":4,"format":"tiles8"}
+    ]"#;
+    cli(root, &["snes-refine", id, "--edits", edits]);
+    let ranges = cli(root, &["snes-data", id, "--limit", "1"]);
+    let coverage = &ranges["coverage"];
+    assert_eq!(coverage["shared_bytes"], 4);
+    assert_eq!(coverage["conflict_bytes"], 2);
+    assert_eq!(
+        coverage["by_kind"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|v| v.as_u64().unwrap())
+            .sum::<u64>(),
+        rom.len() as u64
+    );
+    assert_eq!(ranges["next_offset"], 1);
+    let detail = cli(root, &["snes-asset", id, "cpu-msg"]);
+    assert_eq!(detail["references"][0]["function"], "L000000");
+    assert_eq!(
+        cli(root, &["xrefs", id, "cpu-msg"])["references"],
+        detail["references"]
+    );
+    let original = cli(root, &["snes-extract", id, "--output", "gallery"]);
+    assert_eq!(original["diagnostics"], 1, "{original}");
+    fail(&["snes-extract", id, "--output", "gallery"]);
+    let read = |name: &str| fs::read(root.join("gallery").join(name)).unwrap();
+    assert_eq!(read("raw/cpu-msg.bin"), b"Example\0");
+    assert_eq!(read("text/cpu-msg.txt"), b"Example");
+    assert_eq!(read("raw/cpu-numbers.decoded"), [7, 7, 7]);
+    assert_eq!(
+        read("tables/cpu-numbers.csv"),
+        b"index,value\n0,7\n1,7\n2,7\n"
+    );
+    assert_eq!(&read("audio/cpu-sound.wav")[..4], b"RIFF");
+    assert!(read("tilemaps/cpu-map.png").starts_with(b"\x89PNG"));
+    assert!(read("palettes/cpu-colors.png").starts_with(b"\x89PNG"));
+    assert!(read("graphics/cpu-tiles.png").starts_with(b"\x89PNG"));
+    assert_eq!(read("raw/cpu-broken.bin"), [0; 4]);
+    assert!(!root.join("gallery/raw/cpu-overlap.bin").exists());
+    let html = String::from_utf8(read("index.html")).unwrap();
+    assert!(
+        html.contains("raw/cpu-msg.bin")
+            && html.contains("cpu-colors")
+            && !html.contains("https://")
+    );
+    cli(root, &["snes-extract", id, "--output", "again"]);
+    assert_eq!(
+        read("manifest.json"),
+        fs::read(root.join("again/manifest.json")).unwrap()
+    );
+    assert_eq!(
+        cli(root, &["snes-extract", id, "cpu-map", "--output", "single"])["assets"],
+        3
+    );
+}

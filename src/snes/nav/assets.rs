@@ -1,5 +1,6 @@
 //! Logical assets may overlap. Physical coverage counts each byte once.
 mod codec;
+mod export;
 use super::{Index, architecture, endpoints};
 use crate::store;
 use anyhow::{Context, Result, ensure};
@@ -540,23 +541,16 @@ impl Index {
         let a = c.assets.get(key).context("unknown asset key")?;
         let mut out = self.page("references", offset, limit, self.references(&c, a))?;
         out["asset"] = json!(a);
-        if a.conflict {
-            out["diagnostic"] = json!("overlaps code or header");
-        } else {
-            match codec::decode(self, &c, a) {
-                Ok(preview) => {
-                    out["decoded"] = preview.metadata;
-                    out["previews"] = json!(
-                        preview
-                            .files
-                            .iter()
-                            .map(|(ext, b)| json!({"extension":ext,"bytes":b.len()}))
-                            .collect::<Vec<_>>()
-                    );
-                }
-                Err(e) => out["diagnostic"] = json!(e.to_string()),
-            }
-        }
+        let (preview, diagnostic) = self.previews(&c, a);
+        out["decoded"] = preview.metadata;
+        out["diagnostic"] = json!(diagnostic);
+        out["previews"] = json!(
+            preview
+                .files
+                .iter()
+                .map(|(ext, b)| json!({"extension":ext,"bytes":b.len()}))
+                .collect::<Vec<_>>()
+        );
         out["related"] = json!(
             c.assets
                 .values()

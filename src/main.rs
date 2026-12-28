@@ -1579,6 +1579,52 @@ enum Command {
         #[arg(long, default_value = ".zword")]
         store: PathBuf,
     },
+    /// Page through physical SNES byte ranges.
+    SnesData {
+        binary_id: String,
+        #[command(flatten)]
+        filter: zword::snes::nav::assets::Filter,
+        #[arg(long)]
+        revision: Option<u64>,
+        #[arg(long, default_value = ".zword")]
+        store: PathBuf,
+    },
+    /// Browse logical SNES assets and speculative matches.
+    SnesAssets {
+        binary_id: String,
+        #[command(flatten)]
+        filter: zword::snes::nav::assets::Filter,
+        #[arg(long)]
+        revision: Option<u64>,
+        #[arg(long, default_value = ".zword")]
+        store: PathBuf,
+    },
+    /// Read a SNES asset and page through its references.
+    SnesAsset {
+        binary_id: String,
+        key: String,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        revision: Option<u64>,
+        #[arg(long, default_value = ".zword")]
+        store: PathBuf,
+    },
+    /// Export raw assets, previews and an offline gallery to a new directory.
+    SnesExtract {
+        binary_id: String,
+        key: Option<String>,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        include_candidates: bool,
+        #[arg(long)]
+        revision: Option<u64>,
+        #[arg(long, default_value = ".zword")]
+        store: PathBuf,
+    },
     /// Page through unresolved transfers and discovery issues.
     SnesCandidates {
         binary_id: String,
@@ -4625,6 +4671,60 @@ fn run(command: Command) -> Result<()> {
                 capture.as_ref().map(|s| s.binary_id.as_str()),
             )?;
             println!("{result}");
+        }
+        Command::SnesData {
+            binary_id,
+            filter,
+            revision,
+            store,
+        } => {
+            println!(
+                "{}",
+                zword::snes::nav::Index::for_assets(&store, &binary_id, revision)?.data(&filter)?
+            );
+        }
+        Command::SnesAssets {
+            binary_id,
+            filter,
+            revision,
+            store,
+        } => {
+            println!(
+                "{}",
+                zword::snes::nav::Index::for_assets(&store, &binary_id, revision)?
+                    .assets(&filter)?
+            );
+        }
+        Command::SnesAsset {
+            binary_id,
+            key,
+            revision,
+            offset,
+            limit,
+            store,
+        } => {
+            println!(
+                "{}",
+                zword::snes::nav::Index::for_assets(&store, &binary_id, revision)?
+                    .asset(&key, offset, limit)?
+            );
+        }
+        Command::SnesExtract {
+            binary_id,
+            key,
+            revision,
+            output,
+            include_candidates,
+            store,
+        } => {
+            println!(
+                "{}",
+                zword::snes::nav::Index::for_assets(&store, &binary_id, revision)?.extract(
+                    &output,
+                    key.as_deref(),
+                    include_candidates
+                )?
+            );
         }
         Command::SnesCandidates {
             binary_id,

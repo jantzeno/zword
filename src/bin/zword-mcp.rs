@@ -2999,6 +2999,45 @@ struct SnesCandidatesRequest {
 }
 
 #[derive(Deserialize, JsonSchema)]
+struct SnesBrowseRequest {
+    binary_id: String,
+    revision: Option<u64>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    kind: Option<String>,
+    processor: Option<String>,
+    evidence: Option<String>,
+    address: Option<String>,
+}
+impl SnesBrowseRequest {
+    fn filter(self) -> zword::snes::nav::assets::Filter {
+        zword::snes::nav::assets::Filter {
+            offset: self.offset.unwrap_or(0),
+            limit: self.limit.unwrap_or(50),
+            kind: self.kind,
+            processor: self.processor,
+            evidence: self.evidence,
+            address: self.address,
+        }
+    }
+}
+#[derive(Deserialize, JsonSchema)]
+struct SnesAssetRequest {
+    binary_id: String,
+    key: String,
+    revision: Option<u64>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+#[derive(Deserialize, JsonSchema)]
+struct SnesExtractRequest {
+    binary_id: String,
+    key: String,
+    revision: Option<u64>,
+    max_bytes: Option<u64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct SnesRefineRequest {
     binary_id: String,
     /// Each edit has a key and kind. Use entry, target, data, table, map, label, comment or remove. Addresses are hex strings.
@@ -6278,6 +6317,84 @@ impl Zword {
                     request.trace_id.as_deref(),
                     request.capture_id.as_deref(),
                 )
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        annotations(read_only_hint = true, open_world_hint = false),
+        description = "Page physical SNES ranges with disjoint coverage. Addresses are hexadecimal."
+    )]
+    async fn snes_data(&self, Parameters(r): Parameters<SnesBrowseRequest>) -> CallToolResult {
+        self.run(
+            Lane::Heavy,
+            None,
+            Some(r.binary_id.clone()),
+            move |state, _| {
+                zword::snes::nav::Index::for_assets(&state.store, &r.binary_id, r.revision)?
+                    .data(&r.filter())
+            },
+        )
+        .await
+    }
+    #[tool(
+        annotations(read_only_hint = true, open_world_hint = false),
+        description = "Browse SNES assets by format, evidence, processor or hexadecimal address. Candidates require review."
+    )]
+    async fn snes_assets(&self, Parameters(r): Parameters<SnesBrowseRequest>) -> CallToolResult {
+        self.run(
+            Lane::Heavy,
+            None,
+            Some(r.binary_id.clone()),
+            move |state, _| {
+                zword::snes::nav::Index::for_assets(&state.store, &r.binary_id, r.revision)?
+                    .assets(&r.filter())
+            },
+        )
+        .await
+    }
+    #[tool(
+        annotations(read_only_hint = true, open_world_hint = false),
+        description = "Read a SNES asset by key, preview metadata and paged references."
+    )]
+    async fn snes_asset(&self, Parameters(r): Parameters<SnesAssetRequest>) -> CallToolResult {
+        self.run(
+            Lane::Heavy,
+            None,
+            Some(r.binary_id.clone()),
+            move |state, _| {
+                zword::snes::nav::Index::for_assets(&state.store, &r.binary_id, r.revision)?.asset(
+                    &r.key,
+                    r.offset.unwrap_or(0),
+                    r.limit.unwrap_or(50),
+                )
+            },
+        )
+        .await
+    }
+    #[tool(
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        ),
+        description = "Materialize one SNES asset and available previews as bounded child snapshots with saved origins."
+    )]
+    async fn snes_extract(&self, Parameters(r): Parameters<SnesExtractRequest>) -> CallToolResult {
+        self.run(
+            Lane::Heavy,
+            None,
+            Some(r.binary_id.clone()),
+            move |state, _| {
+                let max = state.max_input_bytes.min(32 * 1024 * 1024);
+                let limit = r.max_bytes.unwrap_or(max);
+                anyhow::ensure!(
+                    (1..=max).contains(&limit),
+                    "invalid SNES extraction byte limit"
+                );
+                zword::snes::nav::Index::for_assets(&state.store, &r.binary_id, r.revision)?
+                    .extract_children(&state.store, &r.key, limit)
             },
         )
         .await
@@ -19686,6 +19803,55 @@ mod tests {
         let request = serde_json::from_value(json!({"binary_id":saved["binary_id"],"limit":1}))?;
         let pending = structured(service.snes_candidates(Parameters(request)).await);
         assert_eq!(pending["revision"], 1);
+        let view = &saved["binary_id"];
+        let args = json!({"binary_id":view,"expected_revision":1,"edits":[{"key":"swatch","kind":"asset","address":"8010","length":2,"format":"palette"}]});
+        let result = structured(
+            service
+                .snes_refine(Parameters(serde_json::from_value(args)?))
+                .await,
+        );
+        assert_eq!(result["revision"], 2);
+        let request = json!({"binary_id":view,"kind":"palette","limit":1});
+        let assets = structured(
+            service
+                .snes_assets(Parameters(serde_json::from_value(request)?))
+                .await,
+        );
+        assert_eq!(assets["assets"][0]["key"], "cpu-swatch");
+        let req = json!({"binary_id":view,"address":"8010"});
+        let data = structured(
+            service
+                .snes_data(Parameters(serde_json::from_value(req)?))
+                .await,
+        );
+        assert_eq!(data["ranges"][0]["kind"], "data");
+        let request = json!({"binary_id":view,"key":"cpu-swatch"});
+        let asset = structured(
+            service
+                .snes_asset(Parameters(serde_json::from_value(request.clone())?))
+                .await,
+        );
+        assert_eq!(asset["asset"], assets["assets"][0]);
+        let extracted = structured(
+            service
+                .snes_extract(Parameters(serde_json::from_value(request)?))
+                .await,
+        );
+        assert_eq!(extracted["children"].as_array().unwrap().len(), 3);
+        for child in extracted["children"].as_array().unwrap() {
+            let origin = store::read_child_origin(
+                &service.state.store,
+                child["origin_id"].as_str().unwrap(),
+            )?;
+            assert_eq!(origin["parent_binary_id"], *view);
+            assert_eq!(origin["revision"], 2);
+        }
+        let small = service
+            .snes_extract(Parameters(serde_json::from_value(
+                json!({"binary_id":view,"key":"cpu-swatch","max_bytes":1}),
+            )?))
+            .await;
+        assert_eq!(small.is_error, Some(true));
         for style in ["instruction", "structured"] {
             let args = json!({"binary_id":saved["binary_id"],"address":"0x8004","snes_style":style,"detail":"full"});
             let answer = structured(
@@ -19697,7 +19863,7 @@ mod tests {
             assert!(text.contains("done") && text.contains("return;"), "{text}");
             assert_eq!(text.contains("void "), style == "structured");
         }
-        let args = json!({"binary_id":saved["binary_id"],"expected_revision":1,"edits":[{"key":"bad","kind":"data","address":"8002","length":1}]});
+        let args = json!({"binary_id":saved["binary_id"],"expected_revision":2,"edits":[{"key":"bad","kind":"data","address":"8002","length":1}]});
         let bad = service
             .snes_refine(Parameters(serde_json::from_value(args)?))
             .await;
@@ -25004,7 +25170,10 @@ mod tests {
                 "scan_ps_vag",
                 "search_source",
                 "session_info",
+                "snes_asset",
+                "snes_assets",
                 "snes_candidates",
+                "snes_data",
                 "sweep_job_status",
                 "sweep_progress",
                 "wasm_sweep_progress",
