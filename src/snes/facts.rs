@@ -245,19 +245,28 @@ impl Facts {
         self.link = None;
     }
 
+    fn saved_bytes(&self) -> u8 {
+        self.stack
+            .iter()
+            .map(|item| {
+                if matches!(item, Saved::Data(_, false)) {
+                    2
+                } else {
+                    1
+                }
+            })
+            .sum()
+    }
+
+    fn frame_bytes(&self) -> u8 {
+        self.saved_bytes()
+            + self
+                .link
+                .map_or(0, |(_, bank)| 2 + u8::from(bank.is_some()))
+    }
+
     pub fn stack_bytes(&self) -> Option<u8> {
-        (!self.damaged).then(|| {
-            self.stack
-                .iter()
-                .map(|item| {
-                    if matches!(item, Saved::Data(_, false)) {
-                        2
-                    } else {
-                        1
-                    }
-                })
-                .sum()
-        })
+        (!self.damaged).then(|| self.saved_bytes())
     }
 
     pub fn balanced(&self) -> bool {
@@ -462,6 +471,7 @@ impl Facts {
         })
     }
     pub fn forget_memory(&mut self) {
+        self.suspended = None;
         self.ram.clear();
         self.copies.clear();
         self.store = None;
@@ -492,23 +502,13 @@ impl Facts {
                 continue;
             };
             if let Some(s) = self.sp
-                && !self.stack.is_empty()
+                && (1..=self.frame_bytes()).any(|i| {
+                    let p = s.wrapping_add(u16::from(i));
+                    self.ram_key(p.into()) == Some(key)
+                        || s >> 8 == 1 && self.ram_key(0x100 | u32::from(p & 255)) == Some(key)
+                })
             {
-                let mut p = s;
-                if self.stack.iter().rev().any(|item| {
-                    let n = if matches!(item, Saved::Data(_, false)) {
-                        2
-                    } else {
-                        1
-                    };
-                    (0..n).any(|_| {
-                        p = p.wrapping_add(1);
-                        self.ram_key(p.into()) == Some(key)
-                            || s >> 8 == 1 && self.ram_key(0x100 | u32::from(p & 255)) == Some(key)
-                    })
-                }) {
-                    self.invalidate();
-                }
+                self.invalidate();
             }
             self.ram.retain(|&(p, _)| p != key);
             self.copies
@@ -689,20 +689,30 @@ impl Facts {
     }
 
     fn set_sp(&mut self, v: Value, e: Option<bool>) {
-        if let (Value::Stack(depth), Some(false)) = (v, e) {
-            while self.stack_bytes().is_some_and(|n| n > depth) {
-                self.stack.pop();
-            }
-            if self.stack_bytes() == Some(depth) {
-                return;
-            }
-        }
         let new = v
             .number()
             .zip(e)
             .map(|(s, e)| if e { 0x100 | (s & 255) } else { s });
         if new.is_some() && new == self.sp {
             return;
+        }
+        // A native TXS or TCS can discard complete pushes within this frame.
+        let depth = match (e, self.sp, new, v) {
+            (Some(false), None, _, Value::Stack(n)) if !self.damaged => Some(u16::from(n)),
+            (Some(false), Some(s), Some(target), _) => {
+                u16::from(self.saved_bytes()).checked_sub(target.wrapping_sub(s))
+            }
+            _ => None,
+        };
+        if let Some(depth) = depth {
+            while u16::from(self.saved_bytes()) > depth {
+                self.stack.pop();
+            }
+            if u16::from(self.saved_bytes()) == depth {
+                self.sp = new;
+                return;
+            }
+            self.invalidate();
         }
         if let Some((s, saved)) = self.suspended.take()
             && new == Some(s)
@@ -1044,6 +1054,14 @@ impl Facts {
                     "sty" => (self.y, index),
                     _ => (Constant(0), byte),
                 };
+                // Stack-relative stores can alias a saved byte even when S is symbolic.
+                if op.addr == Addr::Stack
+                    && self.sp.is_none()
+                    && op.value <= u32::from(self.frame_bytes())
+                    && (op.value != 0 || width != Some(true))
+                {
+                    self.invalidate();
+                }
                 self.write_ram(self.address(op), v.number(), width);
                 let address = self
                     .address(op)
