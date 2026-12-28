@@ -33,6 +33,16 @@ enum Saved {
     Data(Value, bool),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Split {
+    pub bases: [u32; 3],
+    pub count: u8,
+    pub width: u8,
+    pub slot: u16,
+    y: bool,
+    pending: bool,
+}
+
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub(super) struct Facts {
     pub sa1: bool,
@@ -48,6 +58,7 @@ pub(super) struct Facts {
     pub db: Option<u8>,
     pub pbr: Option<u8>,
     pub r15_low: Option<u8>,
+    pub split: Option<Split>,
     pub store: Option<(u16, Value)>,
     pub io: std::collections::BTreeMap<u16, u8>,
     ram: Vec<(u32, u8)>,
@@ -57,9 +68,13 @@ pub(super) struct Facts {
     pub turn: u8,
     pub written: u32,
     high: Option<(u16, u8)>,
+    zero: Option<bool>,
+    negative: Option<bool>,
     comparison: Option<(&'static str, u16)>,
     stack: Vec<Saved>,
     damaged: bool,
+    link: Option<(u16, Option<u8>)>,
+    pub pulled_link: bool,
 }
 
 impl Facts {
@@ -139,6 +154,9 @@ impl Facts {
         if self.db != other.db {
             self.db = None;
         }
+        if self.split != other.split {
+            self.split = None;
+        }
         if self.store != other.store {
             self.store = None;
         }
@@ -154,6 +172,12 @@ impl Facts {
         self.copies.retain(|entry| other.copies.contains(entry));
         if self.high != other.high {
             self.high = None;
+        }
+        if self.zero != other.zero {
+            self.zero = None;
+        }
+        if self.negative != other.negative {
+            self.negative = None;
         }
         if self.comparison != other.comparison {
             self.comparison = None;
@@ -175,6 +199,12 @@ impl Facts {
                 self.invalidate();
             }
         }
+        if self.link != other.link {
+            self.link = None;
+        }
+        if self.pulled_link != other.pulled_link {
+            self.invalidate();
+        }
         self.damaged |= other.damaged;
         *self != old
     }
@@ -182,6 +212,7 @@ impl Facts {
     fn invalidate(&mut self) {
         self.stack.clear();
         self.damaged = true;
+        self.link = None;
     }
 
     pub fn stack_bytes(&self) -> Option<u8> {
@@ -203,7 +234,12 @@ impl Facts {
         !self.damaged && self.stack.is_empty()
     }
 
-    pub fn enter(&mut self) {
+    pub fn enter(&mut self, resume: u32, long: bool) {
+        self.link = Some((
+            (resume as u16).wrapping_sub(1),
+            long.then_some((resume >> 16) as u8),
+        ));
+        self.pulled_link = false;
         self.stack.clear();
         self.damaged = false;
         self.store = None;
@@ -212,12 +248,30 @@ impl Facts {
 
     pub fn resume(&mut self, caller: &Self, extra_bank: Option<u8>) {
         self.stack.clone_from(&caller.stack);
+        self.link = caller.link;
+        self.pulled_link = caller.pulled_link;
         self.damaged |= caller.damaged;
         if let Some(bank) = extra_bank {
             self.push(Value::Constant(bank.into()), Some(true));
         }
         self.store = None;
         self.high = None;
+    }
+
+    // An RTS/RTL can dispatch via a deliberately pushed address.
+    pub fn stack_target(&mut self, pc: u32, long: bool) -> Option<u32> {
+        if self.damaged || self.stack.is_empty() {
+            return None;
+        }
+        let mut frame = self.clone();
+        let address = frame.pop(Some(false)).number()?.wrapping_add(1);
+        let bank = if long {
+            u32::from(frame.pop(Some(true)).number()?) << 16
+        } else {
+            pc & 0xff0000
+        };
+        self.stack = frame.stack;
+        Some(bank | u32::from(address))
     }
 
     fn push(&mut self, value: Value, byte: Option<bool>) {
@@ -412,7 +466,7 @@ impl Facts {
 
     pub fn load(&self, cart: &super::Cartridge, rom: &[u8], op: Op, state: State) -> Option<u16> {
         let byte = match op.name {
-            "lda" | "cmp" | "adc" | "sbc" | "and" | "eor" | "ora" => state.m?,
+            "lda" | "cmp" | "adc" | "sbc" | "and" | "eor" | "ora" | "inc" | "dec" => state.m?,
             "ldx" | "ldy" | "cpx" | "cpy" => state.x?,
             _ => return None,
         };
@@ -459,9 +513,81 @@ impl Facts {
         }
     }
 
-    pub fn branch(&self, name: &str) -> (Option<bool>, Option<(&'static str, u8)>) {
+    // Adjacent load/store pairs must use the same unchanged bounded selector.
+    fn split_pointer(&self, op: Op, state: State) -> Option<Split> {
+        if state.m != Some(true) {
+            return None;
+        }
+        match op.name {
+            "lda" if matches!(op.addr, Addr::Ax | Addr::Ay | Addr::FarX) => {
+                let y = op.addr == Addr::Ay;
+                let Value::Range { count, stride: 1 } = (if y { self.y } else { self.x }) else {
+                    return None;
+                };
+                let base = if op.addr == Addr::FarX {
+                    op.value
+                } else {
+                    (u32::from(self.db?) << 16) | op.value
+                };
+                let mut part = self
+                    .split
+                    .filter(|p| !p.pending && p.width < 3 && p.y == y && p.count == count)
+                    .unwrap_or(Split {
+                        count,
+                        y,
+                        ..Default::default()
+                    });
+                part.bases[usize::from(part.width)] = base;
+                part.pending = true;
+                Some(part)
+            }
+            "sta" if matches!(op.addr, Addr::Direct | Addr::Abs) => {
+                let mut part = self.split.filter(|p| p.pending)?;
+                let addr = self.address(op)?;
+                if addr >= 8192 || self.ram_key(addr).is_none() {
+                    return None;
+                }
+                if part.width == 0 {
+                    part.slot = addr as u16;
+                }
+                if addr != u32::from(part.slot) + u32::from(part.width) {
+                    return None;
+                }
+                part.width += 1;
+                part.pending = false;
+                Some(part)
+            }
+            "jmp" | "jml" => self
+                .split
+                .filter(|p| !p.pending && op.value == u32::from(p.slot)),
+            _ => None,
+        }
+    }
+
+    pub fn changed_selector(&self, old: &Self) -> bool {
+        self.ram.iter().any(|v| !old.ram.contains(v))
+            || self.copies.iter().any(|v| !old.copies.contains(v))
+            || [(self.a, old.a), (self.x, old.x), (self.y, old.y)]
+                .iter()
+                .any(|(v, w)| v != w && v.number().is_some())
+    }
+
+    pub fn branch(
+        &self,
+        name: &str,
+        carry: Option<bool>,
+    ) -> (Option<bool>, Option<(&'static str, u8)>) {
+        let flag = match name {
+            "beq" => self.zero,
+            "bne" => self.zero.map(|v| !v),
+            "bmi" => self.negative,
+            "bpl" => self.negative.map(|v| !v),
+            "bcs" => carry,
+            "bcc" => carry.map(|v| !v),
+            _ => None,
+        };
         let Some((reg, n)) = self.comparison else {
-            return (None, None);
+            return (flag, None);
         };
         let v = match reg {
             "cmp" => self.a,
@@ -475,7 +601,10 @@ impl Facts {
             "bne" => Some(v != n),
             _ => None,
         });
-        (taken, (1..=128).contains(&n).then_some((reg, n as u8)))
+        (
+            taken.or(flag),
+            (1..=128).contains(&n).then_some((reg, n as u8)),
+        )
     }
     pub fn below(&mut self, bound: Option<(&'static str, u8)>) {
         if let Some((reg, count)) = bound {
@@ -498,6 +627,7 @@ impl Facts {
     pub fn interpret(&mut self, pc: u32, op: Op, state: State, loaded: Option<u16>) -> State {
         use Value::*;
         let mut next = state.after(op);
+        self.split = self.split_pointer(op, state);
         if op.name.starts_with("ph")
             || op.name.starts_with("pl")
             || matches!(
@@ -522,6 +652,7 @@ impl Facts {
         let byte = state.m;
         let index = state.x;
         let mask = if byte == Some(true) { 255 } else { 65535 };
+        let result = |v: Value, small: Option<bool>| v.number().zip(small);
         self.comparison = match (op.name, immediate) {
             ("cmp" | "cpx" | "cpy", Constant(n)) => Some((op.name, n)),
             _ => None,
@@ -552,7 +683,22 @@ impl Facts {
             "pha" => self.push(self.a, byte),
             "phx" => self.push(self.x, index),
             "phy" => self.push(self.y, index),
-            "pea" | "pei" | "per" => self.push(Unknown, Some(false)),
+            "pea" => self.push(Constant(op.value as u16), Some(false)),
+            "per" => self.push(Constant(op.target(pc).unwrap() as u16), Some(false)),
+            "pei" => self.push(Unknown, Some(false)),
+            "pla"
+                if byte == Some(false)
+                    && !self.damaged
+                    && self.stack.is_empty()
+                    && self.link.is_some() =>
+            {
+                let (word, long) = self.link.take().unwrap();
+                self.pulled_link = true;
+                if let Some(bank) = long {
+                    self.push(Constant(bank.into()), Some(true));
+                }
+                self.a = Constant(word);
+            }
             "pla" => self.a = self.pop(byte),
             "plx" => self.x = self.pop(index),
             "ply" => self.y = self.pop(index),
@@ -560,12 +706,15 @@ impl Facts {
             "pld" => self.dp = self.pop(Some(false)).number(),
             "txs" | "tcs" => self.invalidate(),
             "lda" => {
-                self.a = match (op.addr, self.x, byte) {
+                let reg = if op.addr == Addr::Ay { self.y } else { self.x };
+                self.a = match (op.addr, reg, byte) {
                     (Addr::FarX, Range { count, stride: 2 }, Some(false)) => Table {
                         base: op.value,
                         count,
                     },
-                    (Addr::Ax, Range { count, stride: 2 }, Some(false)) if self.db.is_some() => {
+                    (Addr::Ax | Addr::Ay, Range { count, stride: 2 }, Some(false))
+                        if self.db.is_some() =>
+                    {
                         Table {
                             base: (u32::from(self.db.unwrap()) << 16) | op.value,
                             count,
@@ -699,7 +848,15 @@ impl Facts {
                     .map(|(a, _)| a & (mask / 2 + 1) != 0);
                 self.a = match self.a {
                     Constant(n) => Constant((n << 1) & mask),
-                    Range { count, stride: 1 } => Range { count, stride: 2 },
+                    Range { count, stride }
+                        if stride <= 127
+                            && u16::from(count - 1) * u16::from(stride) * 2 <= mask =>
+                    {
+                        Range {
+                            count,
+                            stride: stride * 2,
+                        }
+                    }
                     _ => Unknown,
                 }
             }
@@ -784,11 +941,30 @@ impl Facts {
                     self.invalidate();
                 }
             }
-            "tsb" | "trb" | "asl" | "lsr" | "ror" | "rol" | "inc" | "dec" => {
-                self.forget_memory();
+            "inc" | "dec" => {
+                let value = loaded
+                    .map(|v| v.wrapping_add_signed(if op.name == "inc" { 1 } else { -1 }) & mask);
+                self.write_ram(self.address(op), value, byte);
+                self.store = None;
+                self.high = None;
             }
+            "tsb" | "trb" | "asl" | "lsr" | "ror" | "rol" => self.forget_memory(),
             _ => {}
         }
+        // Retain only flags produced by an operation whose result is known.
+        let nz = match op.name {
+            "lda" | "pla" | "and" | "ora" | "eor" | "adc" | "sbc" | "txa" | "tya" => {
+                result(self.a, byte)
+            }
+            "ldx" | "plx" | "inx" | "dex" | "tax" | "tyx" | "tsx" => result(self.x, index),
+            "ldy" | "ply" | "iny" | "dey" | "tay" | "txy" => result(self.y, index),
+            "asl" | "lsr" | "rol" | "ror" | "inc" | "dec" if op.addr == Addr::Acc => {
+                result(self.a, byte)
+            }
+            _ => None,
+        };
+        self.zero = nz.map(|(v, _)| v == 0);
+        self.negative = nz.map(|(v, small)| v & if small { 128 } else { 32768 } != 0);
         if matches!(op.name, "tdc" | "tsc" | "mvn" | "mvp") {
             self.b = if op.name == "tdc" && byte == Some(true) {
                 self.dp.map(|d| (d >> 8) as u8)

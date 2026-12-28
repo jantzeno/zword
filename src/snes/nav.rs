@@ -373,13 +373,25 @@ impl Index {
             let pointer = e.evidence == "pointer_location";
             let pos=self.offset(e.source.into());
             let observed=pos.is_some_and(|i|self.code.cells[i].observed!=0);
+            let instruction=pos.and_then(|p| self.rom.get(p)).map(|b|format!("0x{b:02X}"));
+            let (missing,limit)=match e.evidence{
+                "pointer_location" if instruction.as_deref()==Some("0x7C")||instruction.as_deref()==Some("0xFC")=>("bounded X index and readable pointer table",None),
+                "pointer_location"=>("mapped or initialized pointer bytes",None),
+                "call_depth_limit"=>("shallower call path",Some(32)),
+                "call_context_limit"=>("fewer distinct call contexts",Some(64)),
+                "unmatched_return"=>("matching return frame",None),
+                "unmapped_target"=>("mapped target address",None),
+                "gsu_register"=>("known register value",None),
+                _=>("verified transfer target",None)
+            };
             json!({"site":hex(e.source.into()),"reason":e.evidence,"kind":"transfer","rom_offset":pos,"observed":observed,
+                "opcode":instruction,"missing_evidence":missing,"limit":limit,
                 "pointer":pointer.then(||hex(e.target.into())),
                 "target":(!pointer && !matches!(e.evidence,"gsu_register"|"spc_indirect")).then(||hex(e.target.into()))})
         });
         let issues=self.code.cells.iter().enumerate().filter_map(|(p,c)|{
             let reason=c.issue?;
-            (self.visible(p) && !sites.contains(&p)).then(||json!({"site":hex(self.cart.canonical(p).into()),"kind":"issue","reason":reason,"rom_offset":p,"observed":c.observed!=0}))
+            (self.visible(p) && !sites.contains(&p)).then(||json!({"site":hex(self.cart.canonical(p).into()),"kind":"issue","reason":reason,"limit":match reason {"dispatch_path_limit"=>Some(32),"dispatch_step_limit"=>Some(4096),"dispatch_write_limit"=>Some(65536),_=>None},"rom_offset":p,"observed":c.observed!=0,"opcode":format!("0x{:02X}",self.rom[p]),"missing_evidence":match reason {"unknown_width"=>"known register width","recursive_call"=>"verified return path", "dispatch_path_limit"|"dispatch_step_limit"|"dispatch_write_limit"=>"observed dispatch selector or target",_=>"consistent instruction boundary"}}))
         });
         self.page("candidates", offset, limit, transfers.chain(issues))
     }

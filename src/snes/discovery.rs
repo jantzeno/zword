@@ -107,6 +107,8 @@ struct Call {
     resume: Work,
     long: bool,
     depth: u8,
+    linear: bool,
+    target: u32,
 }
 
 pub(super) fn conflict(cells: &mut [Cell], pos: usize) {
@@ -367,6 +369,8 @@ fn walk(
         work.push(seed);
     }
     let mut calls: Vec<Call> = Vec::new();
+    // Cache only completed straight-line calls with identical input facts.
+    let mut leaves = HashMap::<(u32, u32), (usize, Work)>::new();
     let mut invocations = HashMap::<(u32, u32, u32), u16>::new();
     // Each invocation needs its own return path, even for a previously seen routine.
     let mut visited =
@@ -389,6 +393,7 @@ fn walk(
             facts: Facts::default(),
             caller: None,
         });
+    let mut active = std::collections::VecDeque::new();
     let mut remaining_steps = 4096usize;
     let mut remaining_paths = 32usize;
     let mut budget = crate::discovery::DiscoveryLimits::default().max_candidates;
@@ -397,8 +402,19 @@ fn walk(
         mut state,
         mut facts,
         caller,
-    }) = work.pop().or_else(|| observed.next())
+    }) = active
+        .pop_front()
+        .or_else(|| work.pop())
+        .or_else(|| observed.next())
     {
+        let mut schedule = |job: Work| {
+            // Share the remaining budget between siblings after eight iterations.
+            if job.facts.turn > 8 {
+                active.push_back(job);
+            } else {
+                work.push(job);
+            }
+        };
         if budget == 0 {
             return Ok(Discovery {
                 ranges,
@@ -519,6 +535,13 @@ fn walk(
             .entry(pos)
             .and_modify(|old| old.meet(input))
             .or_insert(input);
+        if let Some(id) = caller
+            && (op.is_call()
+                || op.target(pc).is_some()
+                || op.ends_block() && !matches!(op.name, "rts" | "rtl"))
+        {
+            calls[id].linear = false;
+        }
         let sa1 = cart.mapper == "sa1";
         let held = facts
             .io
@@ -574,7 +597,7 @@ fn walk(
                 };
                 entry.sa1 = true;
                 entry.mmc = mmc;
-                work.push(Work {
+                schedule(Work {
                     pc: addr,
                     state: if base == 0x2203 {
                         State::emulation()
@@ -614,7 +637,13 @@ fn walk(
                 "register_write",
             );
         }
-        let (taken, compared) = facts.branch(op.name);
+        let (taken, compared) = facts.branch(op.name, state.c);
+        // A single iteration cannot rule out a later exit after a loop join.
+        let taken = if op.target(pc).is_some_and(|t| t < pc) && compared.is_none() {
+            None
+        } else {
+            taken
+        };
         let loaded = facts.load(cart, rom, op, state);
         facts.steps = facts.steps.saturating_add(1);
         let block = block_copy(cart, site, op, state, &facts);
@@ -633,26 +662,49 @@ fn walk(
             edge(cart.canonical(r.offset), "data", "block_copy");
             ranges.insert(r);
         }
-        if matches!(op.name, "rts" | "rtl") {
+        let returning = matches!(op.name, "rts" | "rtl");
+        let pushed = if returning {
+            next.facts.stack_target(pc, op.name == "rtl")
+        } else {
+            None
+        };
+        if pushed.is_some()
+            && let Some(id) = caller
+        {
+            calls[id].linear = false;
+        }
+        if returning && (pushed.is_none() || next.facts.pulled_link) {
             if let Some(id) = caller {
                 let call = &calls[id];
                 let short = call.long && op.name == "rts" && pc >> 16 == call.resume.pc >> 16;
-                if (call.long == (op.name == "rtl") || short) && next.facts.balanced() {
+                let resume = pushed.unwrap_or(call.resume.pc);
+                if (call.long == (op.name == "rtl") || short)
+                    && next.facts.balanced()
+                    && (!next.facts.pulled_link || pushed.is_some())
+                    && cart
+                        .offset(cart.project(resume, mmc))
+                        .is_some_and(|q| !cart.header().contains(&q))
+                {
                     // Same-bank RTS pops the PC but leaves JSL's bank on the stack.
                     let mut returned = next.facts;
                     returned.resume(&call.resume.facts, short.then_some((pc >> 16) as u8));
-                    edge(call.resume.pc, "return", "stack");
+                    edge(resume, "return", "stack");
                     edges.insert(Edge {
                         source: call.site,
-                        target: call.resume.pc,
+                        target: cart.project(resume, mmc),
                         kind: "resume",
                         evidence: "stack",
                     });
-                    work.push(Work {
+                    let result = Work {
+                        pc: resume,
                         state,
                         facts: returned,
-                        ..call.resume.clone()
-                    });
+                        caller: call.resume.caller,
+                    };
+                    if call.linear && pushed.is_none() && leaves.len() < 4096 {
+                        leaves.insert((call.site, call.target), (id, result.clone()));
+                    }
+                    schedule(result);
                 } else {
                     cells[pos].issue = Some("unmatched_return");
                     edge(call.resume.pc, "candidate", "unmatched_return");
@@ -663,10 +715,48 @@ fn walk(
         let indirect = matches!(op.addr, Addr::PointerX | Addr::Pointer | Addr::PointerLong);
         let mut targets = Vec::new();
         let reviewed = cart.review.targets.get(&pos).filter(|_| indirect);
-        if let Some(set) = reviewed {
+        if let Some(dest) = pushed {
+            targets.push(dest);
+        } else if let Some(set) = reviewed {
             targets.extend(set);
         } else if indirect {
-            let (slot, entries) = pointers(cart, rom, pc, op, &next.facts);
+            let width = if op.addr == Addr::PointerLong { 3 } else { 2 };
+            let split = next
+                .facts
+                .split
+                .filter(|part| op.addr != Addr::PointerX && usize::from(part.width) == width);
+            let (slot, entries) = if let Some(part) = split {
+                let count = usize::from(part.count);
+                let cols = part.bases[..width]
+                    .iter()
+                    .map(|&addr| mapped(cart, &next.facts, addr, count))
+                    .collect::<Option<Vec<_>>>();
+                let mut entries = Vec::new();
+                if let Some(cols) = cols {
+                    for &p in &cols {
+                        cells[p].label = true;
+                        for c in &mut cells[p..p + count] {
+                            c.pointer = true;
+                        }
+                    }
+                    for i in 0..count {
+                        let bank = if width == 3 {
+                            u32::from(rom[cols[2] + i]) << 16
+                        } else {
+                            pc & 0xff0000
+                        };
+                        entries.push(
+                            bank | u32::from(u16::from_le_bytes([
+                                rom[cols[0] + i],
+                                rom[cols[1] + i],
+                            ])),
+                        );
+                    }
+                }
+                (None, entries)
+            } else {
+                pointers(cart, rom, pc, op, &next.facts)
+            };
             if let Some((base, n)) = slot {
                 edge(base, "data", "pointer");
                 if let Some(p) = cart.offset(cart.project(base, mmc))
@@ -716,7 +806,7 @@ fn walk(
             if op.name == "bcc" {
                 next.facts.below(compared);
             }
-            work.push(fall);
+            schedule(fall);
         }
         for target in targets {
             let Some(dest) = cart
@@ -735,20 +825,33 @@ fn walk(
             cells[dest].label = true;
             let mut incoming = next.clone();
             incoming.pc = target;
-            // A loop calling a dispatcher can advance a selector in RAM on
-            // every return. Keep bounded iterations before the usual join.
+            // Revisit a dispatch loop only while a selector or a RAM fact changes.
             if matches!(op.addr, Addr::Rel | Addr::Rel16)
                 && target < pc
-                && matches!(rom[dest], 0x20 | 0x22 | 0xfc)
-                && next.facts.written > 0
-                && next.facts.written < 65536
-                && next.facts.turn < 32
-                && remaining_paths > 0
-                && remaining_steps > 0
-                && next.facts.steps < 4096
+                && dest <= pos
+                && (dest..pos.min(dest + 64)).any(|i| {
+                    cells[i].is_start() && matches!(rom[i], 0x20 | 0x22 | 0xfc | 0x7c | 0x6c | 0xdc)
+                })
+                && visited
+                    .get(&(
+                        target,
+                        dest,
+                        caller,
+                        [next.state.e, next.state.m, next.state.x],
+                        next.facts.turn,
+                    ))
+                    .is_some_and(|(_, old)| next.facts.changed_selector(old))
             {
-                remaining_paths -= 1;
-                incoming.facts.turn += 1;
+                if remaining_paths == 0 || next.facts.turn >= 32 {
+                    cells[pos].issue = Some("dispatch_path_limit");
+                } else if remaining_steps == 0 || next.facts.steps >= 4096 {
+                    cells[pos].issue = Some("dispatch_step_limit");
+                } else if next.facts.written >= 65536 {
+                    cells[pos].issue = Some("dispatch_write_limit");
+                } else {
+                    remaining_paths -= 1;
+                    incoming.facts.turn += 1;
+                }
             }
             if op.is_call() {
                 // A recursive entry already on this path cannot prove a new return.
@@ -765,6 +868,19 @@ fn walk(
                     edge(target, "candidate", "call_depth_limit");
                     continue;
                 }
+                if let Some((id, result)) = leaves.get(&(site, target)) {
+                    let previous = &calls[*id].resume;
+                    if previous.state == next.state
+                        && previous.pc == next.pc
+                        && previous.facts == next.facts
+                    {
+                        schedule(Work {
+                            caller,
+                            ..result.clone()
+                        });
+                        continue;
+                    }
+                }
                 let count = invocations
                     .entry((site, target, caller.map_or(pc, |id| calls[id].site)))
                     .or_default();
@@ -776,18 +892,22 @@ fn walk(
                 *count += 1;
                 calls.push(Call {
                     entry: dest,
+                    target,
+                    linear: true,
                     site,
                     depth,
                     resume: next.clone(),
                     long: op.name == "jsl",
                 });
                 incoming.caller = Some(calls.len() - 1);
-                incoming.facts.enter();
+                incoming.facts.enter(next.pc, op.name == "jsl");
             }
             edge(
                 target,
                 if op.is_call() { "call" } else { "branch" },
-                if reviewed.is_some() {
+                if pushed.is_some() {
+                    "stack_target"
+                } else if reviewed.is_some() {
                     "review"
                 } else if indirect {
                     "pointer"
@@ -795,7 +915,7 @@ fn walk(
                     "direct"
                 },
             );
-            work.push(incoming);
+            schedule(incoming);
         }
     }
     Ok(Discovery {

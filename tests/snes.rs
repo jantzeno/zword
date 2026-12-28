@@ -358,6 +358,8 @@ fn snes_review_is_atomic_shared_and_replayable() {
     let pending = cli(root, &["snes-candidates", id, "--limit", "1"]);
     assert!(pending["candidates"][0]["target"].is_null());
     assert_eq!(pending["candidates"][0]["pointer"], "0x8004");
+    assert!(pending["candidates"][0]["opcode"].is_string());
+    assert!(pending["candidates"][0]["missing_evidence"].is_string());
     let edit = r#"[{"kind":"table","key":"table","address":"8004","site":"8000","count":1,"width":2},
         {"kind":"label","key":"name","address":"8008","name":"Draw"},
         {"kind":"comment","key":"note","address":"8008","text":"display"},

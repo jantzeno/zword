@@ -463,6 +463,10 @@ pub(super) fn cpu(rec: &InstructionRecord, site: &Site) -> Result<Lifted> {
         _ if op.addr == Rel => {
             out.transfer(site, false, site.next.map(|_| condition(bytes[0])), 24)
         }
+        "rts" | "rtl" if rec.flow == "branch" => {
+            out.transfer(site, false, None, 24);
+            out.bounded("stack dispatch", &["S"], false);
+        }
         "rts" | "rtl" | "rti" => {
             out.ir.effects.push(Effect::Return {
                 stack_pop_bytes: if n == "rts" {

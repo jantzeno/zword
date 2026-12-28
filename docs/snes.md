@@ -87,7 +87,9 @@ even when a query uses a mirror.
 Use `snes-candidates` or MCP `snes_candidates` with a binary ID. Each page
 contains unresolved transfers and discovery issues for the selected
 processor. A null target means the destination is unknown. A pointer is
-the address of a slot or table. Follow `next_offset` until it is null.
+the address of a slot or table. Each issue or transfer includes the
+blocking opcode, the missing evidence and any applicable numerical
+limit. Follow `next_offset` until it is null.
 
 ```sh
 zword snes-candidates "$view" --offset 0 --limit 20
@@ -490,7 +492,11 @@ return sequences and ambiguous widths can leave large regions undiscovered.
 The walk tracks known arithmetic, carry, status bytes, mirrored RAM and
 ROM-backed copies. It keeps up to 32 known RAM bytes and 16 copy spans
 per path. Writes invalidate overlapping evidence. Unknown reads stay
-unknown. Some loops that call a dispatcher can take up to 32 extra paths
+unknown. The walk follows bounded X and Y selectors and split pointer tables
+when consecutive loads and stores establish the low, high and optional
+bank bytes. A known address pushed onto the stack can prove a computed
+return destination. An adjusted return address can skip inline data.
+Loops with changing selectors or RAM can take up to 32 extra paths
 and 4,096 additional steps per walk. The per-path write budget is 64 KiB.
 Call depth is limited to 32 with up to 64 contexts for a given call site,
 target and parent call site. The global discovery budget still applies.

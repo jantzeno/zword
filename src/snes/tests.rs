@@ -575,3 +575,52 @@ fn snes_sa1_dma_count_and_source_must_be_known() {
             .is_empty()
     );
 }
+
+#[test]
+fn split_dispatch_needs_matching_bounded_selectors() {
+    let mut b = vec![
+        0x29, 1, 0xa8, 0xb9, 32, 0x80, 0x85, 8, 0xb9, 34, 0x80, 0x85, 9, 0x6c, 8, 0,
+    ];
+    b.resize(32, 0);
+    b.extend([36, 37, 0x80, 0x80, 0x60, 0x60]);
+    let d = walk(&b);
+    assert!(d.cells[36].is_start() && d.cells[37].is_start());
+    assert!(d.cells[32..36].iter().all(|c| c.pointer));
+    b[8] = 0xbd;
+    assert!(!walk(&b).cells[36].is_start());
+}
+
+#[test]
+fn stack_dispatch_and_adjusted_resume_skip_inline_bytes() {
+    for code in [
+        vec![0xf4, 5, 0x80, 0x60, 0, 0, 0x60],
+        vec![0x62, 2, 0, 0x60, 0, 0, 0x60],
+        vec![0x4b, 0xf4, 5, 0x80, 0x6b, 0, 0x60],
+    ] {
+        let d = walk(&code);
+        assert!(d.cells[6].is_start() && !d.cells[5].is_start());
+        assert!(
+            d.edges
+                .iter()
+                .any(|e| e.evidence == "stack_target" && e.target == 0x8006)
+        );
+    }
+    let b = [
+        0x18, 0xfb, 0xc2, 0x30, 0x20, 10, 0x80, 0, 0, 0x60, 0x68, 0x1a, 0x1a, 0x48, 0x60,
+    ];
+    let d = walk(&b);
+    assert!(d.cells[9].is_start() && !d.cells[7].is_start());
+    assert!(
+        d.edges
+            .iter()
+            .any(|e| e.kind == "resume" && e.target == 0x8009)
+    );
+}
+
+#[test]
+fn concrete_condition_and_ram_updates() {
+    let b = [0xa9, 0, 0x85, 0, 0xe6, 0, 0xa5, 0, 0xd0, 1, 0xea, 0x60];
+    let d = walk(&b);
+    assert!(d.cells[11].is_start() && !d.cells[10].is_start());
+    assert!(walk(&[0xa5, 0, 0xd0, 1, 0xea, 0x60]).cells[4].is_start());
+}

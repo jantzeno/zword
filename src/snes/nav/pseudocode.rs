@@ -464,6 +464,11 @@ impl Index {
                     op.text(None),
                     if op.is_call() {
                         "call"
+                    } else if matches!(op.name, "rts" | "rtl")
+                        && !site.targets.is_empty()
+                        && !returned
+                    {
+                        "branch"
                     } else if matches!(op.name, "rti" | "rts" | "rtl") {
                         "return"
                     } else if matches!(op.name, "stp" | "brk" | "cop") {
