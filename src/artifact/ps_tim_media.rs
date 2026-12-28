@@ -95,7 +95,7 @@ pub fn decode_ps_tim(
     })
 }
 
-fn write_png(raster: &TimRgba8, writer: &mut impl Write) -> Result<()> {
+pub(crate) fn write_png(raster: &TimRgba8, writer: &mut impl Write) -> Result<()> {
     let mut header = [0_u8; 13];
     header[..4].copy_from_slice(&u32::from(raster.width).to_be_bytes());
     header[4..8].copy_from_slice(&u32::from(raster.height).to_be_bytes());

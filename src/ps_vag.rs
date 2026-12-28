@@ -258,7 +258,7 @@ fn read_source(reader: &mut impl Read, dst: &mut [u8]) -> Result<(), VagError> {
     })
 }
 
-fn wav_header(sample_rate_hz: u32, pcm_bytes: u32) -> [u8; 44] {
+pub(crate) fn wav_header(sample_rate_hz: u32, pcm_bytes: u32) -> [u8; 44] {
     let mut header =
         *b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\0\0\0\0\0\0\0\0\x02\0\x10\0data\0\0\0\0";
     header[4..8].copy_from_slice(&(pcm_bytes + 36).to_le_bytes());

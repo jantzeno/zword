@@ -37,7 +37,7 @@ use crate::wasm::{self, WasmModulePage};
 use crate::{xbe, xdvdfs};
 
 mod embedded_media;
-mod ps_tim_media;
+pub(crate) mod ps_tim_media;
 mod ps_vag_media;
 pub use ps_tim_media::{
     DEFAULT_TIM_PNG_BYTES, DEFAULT_TIM_SCAN_BYTES, DEFAULT_TIM_SCAN_LIMIT, MaterializedTim,
