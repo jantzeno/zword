@@ -1813,7 +1813,7 @@ enum Command {
     },
     /// Decode a bounded sequence of instructions with their original bytes.
     InstructionsAt {
-        /// 65C816 mode: emulation, m8x8, m8x16, m16x8, m16x16 or next_snes_mode.
+        /// Use emulation, m8x8, m8x16, m16x8 or m16x16 for 65C816. Pass next_snes_mode to continue either processor.
         #[arg(long)]
         snes_mode: Option<String>,
         /// SHA-256 of an imported input or a selected native image ID.

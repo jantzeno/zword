@@ -6101,7 +6101,9 @@ fn resolved_view_profile(source: &ImageSource, binary_id: &str) -> Option<Result
         ImageSource::FilesetX1 { .. } => fileset_x1_profile(source, binary_id),
         ImageSource::Dyld { parent, .. } => dyld_parent_profile(parent),
         ImageSource::DyldSparse { sources, .. } => sparse_profile(sources),
-        ImageSource::Native(_) | ImageSource::RawFirmware { .. } => return None,
+        ImageSource::Native(_) | ImageSource::SuperFx(_) | ImageSource::RawFirmware { .. } => {
+            return None;
+        }
     })
 }
 

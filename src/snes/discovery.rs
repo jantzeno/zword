@@ -21,6 +21,7 @@ pub(super) struct Cell {
     pub label: bool,
     pub issue: Option<&'static str>,
     pub pointer: bool,
+    pub gsu: Option<super::gsu::Mode>,
 }
 
 impl Cell {
@@ -60,7 +61,7 @@ struct Call {
     depth: u8,
 }
 
-fn conflict(cells: &mut [Cell], pos: usize) {
+pub(super) fn conflict(cells: &mut [Cell], pos: usize) {
     let mut start = pos;
     while cells[start].size == Cell::OPERAND {
         start -= 1;
@@ -69,6 +70,7 @@ fn conflict(cells: &mut [Cell], pos: usize) {
     if cells[start].observed == 0 {
         for c in &mut cells[start..start + n] {
             c.size = 0;
+            c.gsu = None;
             c.issue = Some("conflicting_boundaries");
         }
     } else {
@@ -77,6 +79,14 @@ fn conflict(cells: &mut [Cell], pos: usize) {
 }
 
 pub(super) fn discover(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Result<Discovery> {
+    let mut analysis = walk(cart, rom, trace)?;
+    if cart.superfx() && !analysis.limited {
+        super::graphics::discover(cart, rom, &mut analysis);
+    }
+    Ok(analysis)
+}
+
+fn walk(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Result<Discovery> {
     let mut cells = vec![Cell::default(); rom.len()];
     let successors = if let Some(path) = trace {
         trace::apply(path, cart, rom, &mut cells)?
@@ -240,6 +250,16 @@ pub(super) fn discover(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Re
             && cart.offset(target).is_some()
         {
             edge(target, "data", "operand");
+        }
+        if cart.superfx()
+            && let Some((kind, dest)) = super::graphics::write(&mut facts, op, state)
+        {
+            let mapped = cart.gsu_offset(dest).is_some();
+            edge(
+                dest,
+                if mapped { kind } else { "candidate" },
+                "register_write",
+            );
         }
         let next = Work {
             pc: (pc & 0xff0000) | u32::from((pc as u16).wrapping_add(op.len as u16)),

@@ -4141,7 +4141,7 @@ struct NativeBytesRequest {
 
 #[derive(Deserialize, JsonSchema)]
 struct InstructionsAtRequest {
-    /// 65C816 mode: emulation, m8x8, m8x16, m16x8, m16x16 or next_snes_mode.
+    /// 65C816 emulation, m8x8, m8x16, m16x8 or m16x16. Reuse next_snes_mode on either CPU.
     snes_mode: Option<String>,
     /// Snapshot or selected image ID.
     binary_id: String,
@@ -6244,7 +6244,7 @@ impl Zword {
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Save SNES routine and reference discovery for an imported cartridge, optionally using an imported trace. Pass the returned binary_id to navigation tools."
+        description = "Save SNES routine and reference discovery for an imported cartridge, optionally using an imported trace. Use binary_id for the CPU and superfx_binary_id for Super FX navigation and instructions."
     )]
     async fn snes_analyze(
         &self,

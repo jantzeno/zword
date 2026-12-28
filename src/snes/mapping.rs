@@ -2,6 +2,34 @@ use super::{BANK, Cartridge};
 use crate::image::{ImageInfo, Segment};
 
 impl Cartridge {
+    pub(crate) fn superfx(&self) -> bool {
+        matches!(self.cartridge_type, 0x13..=0x15 | 0x1a) && self.unsupported.is_none()
+    }
+    pub(super) fn gsu_offset(&self, pc: u32) -> Option<usize> {
+        if pc >= 0x600000 {
+            return None;
+        }
+        let addr = if pc < 0x400000 { pc | 0x8000 } else { pc };
+        self.offset(addr)
+    }
+    pub(crate) fn gsu_image(&self) -> ImageInfo {
+        let mut info = self.image();
+        info.architecture = "superfx".into();
+        info.entry = None;
+        info.segments.retain(|s| s.address < 0x600000);
+        let mut low = Vec::new();
+        for s in &info.segments {
+            if s.address < 0x400000 {
+                let mut alias = s.clone();
+                alias.address -= BANK as u64;
+                low.push(alias);
+            }
+        }
+        info.segments.extend(low);
+        info.segments.sort_by_key(|s| s.address);
+        info
+    }
+
     pub(super) fn bank_size(&self) -> usize {
         if self.mapper == "hirom" {
             2 * BANK
@@ -44,6 +72,13 @@ impl Cartridge {
             return None;
         }
         let window = bank & 0x7f;
+        if self.superfx() && window >= 0x40 {
+            if window >= 0x60 {
+                return None;
+            }
+            let physical = ((window - 0x40) * 2 + ((pc >> 15) & 1)) as usize;
+            return Some(self.bank_offset(physical) + (pc as usize & 0x7fff));
+        }
         if self.mapper == "hirom" {
             if window < 0x40 && pc & 0x8000 == 0 {
                 return None;

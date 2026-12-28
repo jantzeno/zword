@@ -2,6 +2,7 @@ use super::{
     Cartridge, MAX_ROM,
     cpu::{self, Addr, Op},
     discovery::{self, Cell},
+    gsu,
 };
 use crate::{onecall, store};
 use anyhow::{Context, Result, bail};
@@ -121,11 +122,12 @@ pub fn export(
     let size = cart.bank_size();
     let origin = 0x10000 - size;
     let mut main = create(&src.join("main.s"))?;
-    writeln!(
-        main,
+    let mut graphics = None;
+    let setup = format!(
         ".MEMORYMAP\n  SLOTSIZE ${size:04X}\n  DEFAULTSLOT 0\n  SLOT 0 ${origin:04X}\n.ENDME\n.ROMBANKSIZE ${size:04X}\n.ROMBANKS {banks}"
-    )?;
-    // .LOROM reserves the speed byte and .SNEScart.header() recomputes the checksum.
+    );
+    writeln!(main, "{setup}")?;
+    // .LOROM reserves the speed byte and .SNESHEADER recomputes the checksum.
     let mut header = create(&src.join("hdr.asm"))?;
     write_data(
         &mut header,
@@ -136,6 +138,7 @@ pub fn export(
     header.flush()?;
     let mut counts = BTreeMap::<&str, usize>::new();
     let mut instructions = 0;
+    let mut superfx_instructions = 0;
     let mut observed = 0;
     let mut states = 0;
     let mut issues = Vec::new();
@@ -164,6 +167,47 @@ pub fn export(
             let (kind, n) = if pos == cart.header().start {
                 writeln!(out, ".include \"src/hdr.asm\"")?;
                 ("header", cart.header().len())
+            } else if c.gsu.is_some() {
+                if graphics.is_none() {
+                    let mut f = create(&src.join("gsu.asm"))?;
+                    writeln!(f, "{setup}")?;
+                    graphics = Some(f);
+                }
+                let fx = graphics.as_mut().unwrap();
+                writeln!(
+                    fx,
+                    ".BANK {bank} SLOT 0\n.ORG ${:04X}\n.SECTION \"FX{pos}\" FORCE",
+                    pos % size
+                )?;
+                let mut until = pos;
+                while until < end
+                    && let Some(mode) = cells[until].gsu
+                {
+                    if until > pos && (cells[until].issue.is_some() || cells[until].label) {
+                        break;
+                    }
+                    if cells[until].label {
+                        writeln!(fx, "L{until:06X}:")?;
+                    }
+                    let op = gsu::decode(&rom[until..], mode)
+                        .map_err(|_| anyhow::anyhow!("lost Super FX state at {until:#x}"))?;
+                    // WLA inserts prefixes for alternate mnemonics. Emit each
+                    // prefix once and annotate the resulting instruction.
+                    let base = gsu::Op {
+                        mode: gsu::Mode::default(),
+                        ..op
+                    }
+                    .text();
+                    let effective = op.text();
+                    let note = if effective == base { "" } else { &effective };
+                    writeln!(fx, "    {base} ; {until:06X} {note}")?;
+                    until += op.len;
+                    superfx_instructions += 1;
+                }
+                writeln!(fx, ".ENDS")?;
+                let n = until - pos;
+                writeln!(out, "    .incbin \"gsu.bin\" SKIP {pos} READ {n}")?;
+                ("superfx", n)
             } else if c.is_start() {
                 let op = cpu::decode(&rom[pos..], c.state)
                     .map_err(|_| anyhow::anyhow!("lost instruction state at {pos:#x}"))?;
@@ -203,16 +247,42 @@ pub fn export(
         "unresolved_transfers":candidates.clone().count(),
         "observed_successors":discovery.edges.iter().filter(|e|e.evidence=="observed").count(),
         "binary_id":target.binary_id,"snes":report,"banks":banks,
-        "instructions":instructions,"observed_starts":observed,"observed_states":states,
+        "instructions":instructions,"superfx_instructions":superfx_instructions,"observed_starts":observed,"observed_states":states,
         "byte_counts":counts,"limit_reached":discovery.limited,"issue_count":issue_count,
         "status":if discovery.limited || issue_count!=0 || counts.contains_key("unclassified") {"partial"} else {"complete"},
     });
     let mut analysis = summary.clone();
-    analysis["candidates"] = json!(candidates.take(4096).collect::<Vec<_>>());
+    analysis["candidates"] = Value::Array(
+        candidates
+            .take(4096)
+            .map(|e| {
+                let mut row = json!(e);
+                if e.evidence == "gsu_register" {
+                    row["target"] = Value::Null;
+                }
+                row
+            })
+            .collect(),
+    );
+    analysis["launches"] = json!(
+        discovery
+            .edges
+            .iter()
+            .filter(|e| e.kind == "launch")
+            .take(4096)
+            .collect::<Vec<_>>()
+    );
     analysis["issues"] = Value::Array(issues);
     write("analysis.json", &serde_json::to_vec_pretty(&analysis)?)?;
     write("src/linkfile", b"[objects]\ngame.o\n")?;
     write("README.md",b"Run `make` with WLA-DX 10.9a to produce game.smc and game.sym.\nLabels use headerless hexadecimal ROM offsets. Data marked unclassified may include code.\nThe first 4096 discovery issues are in analysis.json. Original checksums are preserved.\n")?;
+    let assemble_fx = if let Some(mut fx) = graphics {
+        fx.flush()?;
+        write("src/gsulink", b"[objects]\ngsu.o\n")?;
+        "wla-superfx -o gsu.o src/gsu.asm\n\twlalink src/gsulink gsu.bin\n\t"
+    } else {
+        ""
+    };
     let link = if prefix.is_empty() {
         "wlalink -S src/linkfile game.smc"
     } else {
@@ -221,7 +291,8 @@ pub fn export(
     };
     write(
         "Makefile",
-        format!(".PHONY: all\nall:\n\twla-65816 -o game.o src/main.s\n\t{link}\n").as_bytes(),
+        format!(".PHONY: all\nall:\n\t{assemble_fx}wla-65816 -o game.o src/main.s\n\t{link}\n")
+            .as_bytes(),
     )?;
     Ok(summary)
 }

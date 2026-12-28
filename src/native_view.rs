@@ -107,6 +107,7 @@ impl SweepImageInput {
 
 pub enum ImageSource {
     Native(PathBuf),
+    SuperFx(PathBuf),
     /// V1 fileset view. The member subtype alone selects the decoder.
     Fileset {
         parent: PathBuf,
@@ -225,7 +226,11 @@ impl ImageSource {
                     crate::artifact::kind(&parent)? == crate::artifact::ArtifactKind::Snes,
                     "invalid SNES parent"
                 );
-                return Ok(Self::Native(parent));
+                return Ok(if view.superfx {
+                    Self::SuperFx(parent)
+                } else {
+                    Self::Native(parent)
+                });
             }
             if fileset_view::has_magic(&prefix) {
                 let view = fileset_view::read_body(&mut file)?;
@@ -341,6 +346,16 @@ impl ImageSource {
 
     pub fn open(&self) -> Result<Image> {
         match self {
+            Self::SuperFx(path) => {
+                let mut f = File::open(path)?;
+                let len = f.metadata()?.len();
+                let cart = crate::snes::probe(&mut f, len)?
+                    .filter(|c| c.superfx())
+                    .context("expected Super FX cartridge")?;
+                let mut image = with_provenance(Image::open(path)?, path);
+                image.info = cart.gsu_image();
+                Ok(image)
+            }
             Self::Native(path) => Image::open(path).map(|image| with_provenance(image, path)),
             Self::Fileset { parent, ordinal } => Image::open_fileset_image(parent, *ordinal),
             Self::FilesetX1 { parent, ordinal } => {
@@ -492,7 +507,7 @@ impl ImageSource {
                 (source.open()?, Some(ViewSelection::RawFirmware), Vec::new())
             }
             Self::DyldSparse { .. } => unreachable!("sparse view handled above"),
-            Self::Native(_) => (source.open()?, None, Vec::new()),
+            Self::Native(_) | Self::SuperFx(_) => (source.open()?, None, Vec::new()),
         };
         let mut sources = Vec::with_capacity(1 + companions.len());
         sources.push(SourceIdentity {

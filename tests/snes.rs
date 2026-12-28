@@ -248,3 +248,85 @@ fn saved_discovery_is_explicit_and_keeps_gaps_out_of_functions() {
         1
     );
 }
+
+#[test]
+fn superfx_launch_navigation_delay_slot_and_rebuild() {
+    let tmp = Scratch::new("snes-superfx");
+    let root = &tmp.0;
+    let mut rom = snes(&[
+        0x18, 0xfb, 0xc2, 0x10, 0xa9, 0, 0x8d, 0x34, 0x30, 0xa2, 0x20, 0x80, 0x8e, 0x1e, 0x30, 0x60,
+    ]);
+    rom[0x7fd6] = 0x13;
+    // ALT1, LMS, LINK #4, IWT R15, NOP in the delay slot, STOP.
+    rom[32..41].copy_from_slice(&[0x3d, 0xa0, 4, 0x94, 0xff, 0x30, 0x80, 1, 0]);
+    rom[48..50].copy_from_slice(&[0x9b, 1]);
+    fs::write(root.join("rom"), &rom).unwrap();
+    let saved = cli(root, &["snes-analyze", "rom"]);
+    let cpu = saved["binary_id"].as_str().unwrap();
+    let fx = saved["superfx_binary_id"].as_str().unwrap();
+    assert_ne!(cpu, fx);
+    assert_eq!(
+        cli(root, &["function-at", fx, "0x8028"])["function"]["name"],
+        "L000020"
+    );
+    assert_eq!(cli(root, &["functions", fx])["total"], 2);
+    assert_eq!(
+        cli(root, &["function-at", cpu, "0x8020"])["match"],
+        "unresolved"
+    );
+    assert_eq!(
+        cli(root, &["function-at", fx, "0x27"])["function"]["name"],
+        "L000020"
+    );
+    assert_eq!(
+        cli(root, &["callers", fx, "0x8020"])["callers"][0]["architecture"],
+        "65c816"
+    );
+    assert_eq!(
+        cli(root, &["callees", cpu, "0x8000"])["callees"][0]["name"],
+        "L000020"
+    );
+    assert_eq!(
+        cli(root, &["callees", fx, "0x8020"])["callees"][0]["name"],
+        "L000030"
+    );
+    assert_eq!(
+        cli(root, &["xrefs", fx, "0x8020"])["references"][0]["kind"],
+        "launch"
+    );
+    let first = cli(root, &["instructions-at", fx, "0x8020", "--count", "1"]);
+    assert_eq!(first["architecture"], "superfx");
+    let next = cli(
+        root,
+        &[
+            "instructions-at",
+            fx,
+            "0x8021",
+            "--count",
+            "1",
+            "--snes-mode",
+            first["next_snes_mode"].as_str().unwrap(),
+        ],
+    );
+    assert_eq!(next["instructions"][0]["instruction"], "lms r0,($0008)");
+    let export = cli(root, &["snes-export", fx, "--output", "project"]);
+    assert_eq!(
+        export["superfx_instructions"],
+        saved["superfx_instructions"]
+    );
+    if ["make", "wla-65816", "wla-superfx", "wlalink"]
+        .iter()
+        .all(|tool| Command::new(tool).arg("-h").output().is_ok())
+    {
+        let project = root.join("project");
+        assert!(
+            Command::new("make")
+                .arg("-s")
+                .current_dir(&project)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(fs::read(project.join("game.smc")).unwrap(), rom);
+    }
+}

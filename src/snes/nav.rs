@@ -21,6 +21,7 @@ use std::{
 
 pub struct Index {
     id: String,
+    gsu: bool,
     cart: Cartridge,
     code: Discovery,
     entries: BTreeSet<usize>,
@@ -34,12 +35,19 @@ pub fn analyze(root: &Path, rom: &str, trace: Option<&str>) -> Result<Value> {
         .map(|id| store::open_snapshot_with_max_bytes(root, id, Some(view::TRACE_LIMIT)))
         .transpose()?;
     let index = Index::build(rom, path.as_path(), trace_path.as_deref())?;
-    let view = view::View {
+    let mut view = view::View {
+        superfx: false,
         rom: rom.into(),
         trace: trace.map(str::to_owned),
     };
     let mut answer = index.coverage();
     answer["binary_id"] = json!(view::publish(root, &view)?);
+    if index.cart.superfx() {
+        view.superfx = true;
+        answer["superfx_binary_id"] = json!(view::publish(root, &view)?);
+        answer["superfx_instructions"] =
+            json!(index.code.cells.iter().filter(|c| c.gsu.is_some()).count());
+    }
     answer["parent_binary_id"] = json!(rom);
     answer["trace_id"] = json!(trace);
     Ok(answer)
@@ -47,6 +55,25 @@ pub fn analyze(root: &Path, rom: &str, trace: Option<&str>) -> Result<Value> {
 
 fn label(offset: usize) -> String {
     format!("L{offset:06X}")
+}
+
+fn architecture(gsu: bool) -> &'static str {
+    if gsu { "superfx" } else { "65c816" }
+}
+
+fn endpoints(cart: &Cartridge, e: &discovery::Edge) -> Option<(usize, usize)> {
+    let fx = e.evidence.starts_with("gsu");
+    let a = if fx {
+        cart.gsu_offset(e.source)
+    } else {
+        cart.offset(e.source)
+    }?;
+    let b = if fx || e.kind == "launch" {
+        cart.gsu_offset(e.target)
+    } else {
+        cart.offset(e.target)
+    }?;
+    Some((a, b))
 }
 
 impl Index {
@@ -66,16 +93,24 @@ impl Index {
             return Ok(None);
         }
         let path = store::open_snapshot_with_max_bytes(root, id, Some(view::ROM_LIMIT))?;
-        if n <= view::MAX_VIEW && view::read(&path)?.is_none() {
-            return Ok(None);
-        }
+        let gsu = if n <= view::MAX_VIEW {
+            let Some(v) = view::read(&path)? else {
+                return Ok(None);
+            };
+            v.superfx
+        } else {
+            false
+        };
         if n > view::MAX_VIEW
             && crate::artifact::kind(&path)? != crate::artifact::ArtifactKind::Snes
         {
             return Ok(None);
         }
         let (rom, trace) = view::inputs(root, path)?;
-        Ok(Some(Self::build(id, &rom, trace.as_deref())?))
+        let mut index = Self::build(id, &rom, trace.as_deref())?;
+        ensure!(!gsu || index.cart.superfx(), "expected Super FX cartridge");
+        index.gsu = gsu;
+        Ok(Some(index))
     }
 
     fn build(id: &str, path: &Path, trace: Option<&Path>) -> Result<Self> {
@@ -99,10 +134,13 @@ impl Index {
             .collect();
         let mut paths = BTreeMap::<usize, Vec<usize>>::new();
         for e in &code.edges {
-            let (Some(a), Some(b)) = (start(e.source), start(e.target)) else {
+            let Some((a, b)) = endpoints(&cart, e) else {
                 continue;
             };
-            if e.kind == "call"
+            if !code.cells[a].is_start() || !code.cells[b].is_start() {
+                continue;
+            }
+            if matches!(e.kind, "call" | "entry" | "launch")
                 || (e.kind == "branch" && matches!(e.evidence, "pointer" | "observed"))
             {
                 entries.insert(b);
@@ -111,11 +149,11 @@ impl Index {
             }
         }
         // Mark shared tails as ambiguous and propagate that ambiguity once.
-        let mut owners = BTreeMap::new();
+        let mut owners = BTreeMap::<usize, Option<usize>>::new();
         let mut todo: VecDeque<_> = entries.iter().map(|&i| (i, Some(i))).collect();
         while let Some((pos, mut root)) = todo.pop_front() {
             if let Some(&old) = owners.get(&pos) {
-                if old == root || old == None {
+                if old == root || old.is_none() {
                     continue;
                 }
                 root = None;
@@ -137,6 +175,7 @@ impl Index {
         }
         Self {
             id: id.to_string(),
+            gsu: false,
             cart,
             code,
             entries,
@@ -146,7 +185,18 @@ impl Index {
     }
 
     fn offset(&self, pc: u64) -> Option<usize> {
-        self.cart.offset(pc.try_into().ok()?)
+        let pc = pc.try_into().ok()?;
+        if self.gsu {
+            self.cart.gsu_offset(pc)
+        } else {
+            self.cart.offset(pc)
+        }
+    }
+    fn visible(&self, i: usize) -> bool {
+        self.code.cells[i].gsu.is_some() == self.gsu
+    }
+    fn entries(&self) -> impl Iterator<Item = usize> + '_ {
+        self.entries.iter().copied().filter(|&i| self.visible(i))
     }
     fn owner(&self, mut pos: usize) -> Option<usize> {
         while self.code.cells[pos].size == discovery::Cell::OPERAND {
@@ -156,13 +206,13 @@ impl Index {
     }
     fn row(&self, i: usize) -> Value {
         json!({"address":hex(self.cart.canonical(i).into()),"name":label(i),"rom_offset":i,
-            "file_offset":self.cart.prefix_bytes+i,"name_inferred_from":"rom_offset",
+            "architecture":architecture(self.code.cells[i].gsu.is_some()),"file_offset":self.cart.prefix_bytes+i,"name_inferred_from":"rom_offset",
             "evidence":if self.code.cells[i].observed!=0 {"observed"}else{"inferred"},
             "code_bytes":self.lengths[&i],"extent":"reachable_instructions","decompilable":false})
     }
     fn base(&self) -> Value {
         json!({"status":"partial","source":"snes_discovery","binary_id":self.id,
-            "architecture":"65c816","limit_reached":self.code.limited})
+            "architecture":architecture(self.gsu),"limit_reached":self.code.limited})
     }
     pub fn coverage(&self) -> Value {
         let mut answer = self.base();
@@ -170,16 +220,16 @@ impl Index {
         let mut bytes = 0;
         let mut observed = 0;
         for c in &self.code.cells {
-            if c.is_start() {
+            if c.is_start() && c.gsu.is_some() == self.gsu {
                 instructions += 1;
                 bytes += usize::from(c.size);
                 observed += usize::from(c.observed != 0);
             }
         }
-        answer["coverage"] = json!({"functions":self.entries.len(),"instructions":instructions,
+        answer["coverage"] = json!({"functions":self.entries().count(),"instructions":instructions,
             "observed_starts":observed,"inferred_starts":instructions-observed,
             "code_bytes":bytes,"rom_bytes":self.cart.rom_bytes,
-            "unresolved_transfers":self.code.edges.iter().filter(|e|e.kind=="candidate").count()});
+            "unresolved_transfers":self.code.edges.iter().filter(|e|e.kind=="candidate" && e.evidence.starts_with("gsu")==self.gsu).count()});
         answer
     }
 
@@ -220,9 +270,7 @@ impl Index {
             "functions",
             listing.offset,
             listing.limit,
-            self.entries
-                .iter()
-                .copied()
+            self.entries()
                 .filter(|&i| u64::from(self.cart.canonical(i)) >= from)
                 .map(|i| self.row(i)),
         )
@@ -255,11 +303,7 @@ impl Index {
             "functions",
             offset,
             limit,
-            self.entries
-                .iter()
-                .copied()
-                .filter(|&i| matches(i))
-                .map(|i| self.row(i)),
+            self.entries().filter(|&i| matches(i)).map(|i| self.row(i)),
         )
     }
 
@@ -273,9 +317,7 @@ impl Index {
             "matches",
             offset,
             limit,
-            self.entries
-                .iter()
-                .copied()
+            self.entries()
                 .filter(|&i| {
                     if query.contains {
                         label(i).contains(&needle)
@@ -292,6 +334,7 @@ impl Index {
         result["address"] = json!(hex(pc));
         if let Some(p) = self.offset(pc)
             && let Some(i) = self.owner(p)
+            && self.visible(i)
         {
             result["match"] = json!(if p == i { "entry" } else { "body" });
             result["function"] = self.row(i);
@@ -317,17 +360,16 @@ impl Index {
                 .and_then(|s| usize::from_str_radix(s, 16).ok())
                 .filter(|&p| p < self.cart.rom_bytes && self.code.cells[p].label),
         };
-        let Some(target) = target else {
+        let Some(target) = target.filter(|&i| self.owner(i).is_none_or(|p| self.visible(p))) else {
             return Ok(json!({"status":"not_found","binary_id":self.id,"source":"snes_discovery"}));
         };
         let mut groups = BTreeMap::<usize, BTreeSet<u32>>::new();
         let mut refs = Vec::new();
         for edge in &self.code.edges {
-            if !matches!(edge.kind, "call" | "branch" | "data") {
+            if !matches!(edge.kind, "call" | "branch" | "data" | "launch") {
                 continue;
             }
-            let (Some(a), Some(b)) = (self.cart.offset(edge.source), self.cart.offset(edge.target))
-            else {
+            let Some((a, b)) = endpoints(&self.cart, edge) else {
                 continue;
             };
             if !self.code.cells[a].is_start() {
@@ -365,7 +407,7 @@ impl Index {
                 refs.into_iter().map(|(e, f)| {
                     json!({
                         "site":hex(e.source.into()),"target":hex(e.target.into()),"kind":e.kind,
-                        "evidence":e.evidence,"function":f.map(|i|self.row(i))
+                        "source_architecture":architecture(e.evidence.starts_with("gsu")),"target_architecture":architecture(e.evidence.starts_with("gsu")||e.kind=="launch"),"evidence":e.evidence,"function":f.map(|i|self.row(i))
                     })
                 }),
             )?

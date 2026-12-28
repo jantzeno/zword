@@ -40,6 +40,8 @@ pub(super) struct Facts {
     pub y: Value,
     pub dp: Option<u16>,
     pub db: Option<u8>,
+    pub pbr: Option<u8>,
+    pub r15_low: Option<u8>,
     pub store: Option<(u16, Value)>,
     stack: Vec<Saved>,
     damaged: bool,
@@ -69,6 +71,12 @@ impl Facts {
         }
         if self.dp != other.dp {
             self.dp = None;
+        }
+        if self.pbr != other.pbr {
+            self.pbr = None;
+        }
+        if self.r15_low != other.r15_low {
+            self.r15_low = None;
         }
         if self.db != other.db {
             self.db = None;

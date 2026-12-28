@@ -5,6 +5,7 @@ use synthetic inputs. Keep images, reference projects, traces and generated
 assembly outside the repository.
 
 Use Python 3.9 or newer, Make and WLA-DX with `wla-65816` and `wlalink`.
+Mixed CPU and Super FX projects also need `wla-superfx`.
 
 ```sh
 cargo build --locked --bin zword
@@ -19,7 +20,9 @@ titles, hashes or individual cartridge measurements.
 Each run checks header and checksum validity, byte accounting, reset
 mapping, instruction boundaries in the generated source, and a byte-for-byte
 rebuild including any copier prefix. Copies with the same payload must
-produce the same CPU instruction boundaries.
+produce the same CPU instruction boundaries. For mixed projects it also
+checks the processor selected by each view and follows a launch reference
+between processors.
 
 ## Optional reference comparison
 

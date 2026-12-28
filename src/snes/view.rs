@@ -16,6 +16,8 @@ pub(super) const MAX_VIEW: u64 = 512;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct View {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub superfx: bool,
     pub rom: String,
     pub trace: Option<String>,
 }

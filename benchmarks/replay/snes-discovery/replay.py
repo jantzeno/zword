@@ -71,6 +71,10 @@ def listing(project, rom, size=32768):
             if body.startswith('.include'):
                 require(pos == size-64, 'misplaced internal header')
                 pos += 64
+            elif body.startswith('.incbin'):
+                _, name, _, skip, _, length = body.split()
+                require(name == '"gsu.bin"' and int(skip) == pos, 'misplaced Super FX block')
+                pos += int(length)
             elif body.startswith('.db'):
                 pos += body.count('$')
             elif body and not body.startswith('.') and not body.endswith(':'):
@@ -81,6 +85,38 @@ def listing(project, rom, size=32768):
         require(pos == (bank+1)*size, f'bank {bank} length differs')
     return starts
 
+
+
+def check_graphics(run, path, project, summary):
+    saved = run('snes-analyze', path)
+    fx = saved['superfx_binary_id']
+    require(saved['superfx_instructions'] == summary['superfx_instructions'],
+            'inconsistent Super FX discovery')
+    launches = json.loads((project / 'analysis.json').read_text())['launches']
+    require(launches, 'missing launch evidence')
+    for edge in launches:
+        dest = hex(edge['target'])
+        entry = run('function-at', fx, dest)
+        if entry['match'] != 'entry':
+            continue
+        name = entry['function']['name']
+        require(name + ':' in (project / 'src/gsu.asm').read_text(), 'missing launch label')
+        page = run('instructions-at', fx, dest, '--count', '1')
+        require(page['architecture'] == 'superfx' and
+                page['instructions'][0]['file_offset'] == entry['function']['file_offset'],
+                'wrong Super FX window')
+        refs = run('xrefs', fx, dest, '--limit', '256')['references']
+        require(any(e['kind'] == 'launch' and int(e['site'], 16) == edge['source']
+                    for e in refs), 'missing CPU launch reference')
+        site = hex(edge['source'])
+        caller = run('function-at', saved['binary_id'], site)
+        if caller['match'] == 'unresolved':
+            continue
+        callees = run('callees', saved['binary_id'], site, '--limit', '256')['callees']
+        require(any(f['name'] == name and f['architecture'] == 'superfx' for f in callees),
+                'missing Super FX callee')
+        return
+    raise ValueError('no launch with a resolved caller and graphics entry')
 
 
 def replay(cli, root, tmp, ref, save_trace):
@@ -103,6 +139,8 @@ def replay(cli, root, tmp, ref, save_trace):
             starts = listing(project, rom, size)
             require(len(starts) == summary['instructions'], 'CPU instruction count differs')
             require(summary['snes']['reset'] % size in starts, 'missing reset instruction')
+            if summary['superfx_instructions']:
+                check_graphics(run, path, project, summary)
             return starts, summary
 
     roms = root / 'ROMS' if (root / 'ROMS').is_dir() else root

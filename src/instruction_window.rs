@@ -435,9 +435,12 @@ fn snes_window(
     mode: Option<&str>,
 ) -> Result<InstructionWindow> {
     use crate::snes::cpu::{self, State};
+    use crate::snes::gsu;
     use WindowReason::*;
     use WindowStatus::*;
-    let mut state = match mode {
+    let graphics = image.info.architecture == "superfx";
+    let mut fx = gsu::Mode::parse(mode.filter(|_| graphics))?;
+    let mut state = match mode.filter(|_| !graphics) {
         Some(m) => State::parse(m)?,
         None if Some(address) == image.info.entry => State::emulation(),
         None => State::default(),
@@ -478,7 +481,46 @@ fn snes_window(
         if rest.is_empty() {
             return Ok(window.stop(status, EndOfCodeRange, "End of ROM mapping."));
         }
-        let op = match cpu::decode(rest, state) {
+        let pc = address as u32 + pos as u32;
+        let decoded = if graphics {
+            gsu::decode(rest, fx).map(|op| {
+                if !full {
+                    fx = fx.after(op);
+                }
+                (
+                    op.len,
+                    op.text(),
+                    op.target(pc).map(|v| (u64::from(v), TargetKind::Branch)),
+                )
+            })
+        } else {
+            cpu::decode(rest, state).map(|op| {
+                let target_value = op.target(pc).map(|v| {
+                    (
+                        u64::from(v),
+                        if op.is_call() {
+                            TargetKind::Call
+                        } else if op.name == "per" {
+                            TargetKind::Address
+                        } else {
+                            TargetKind::Branch
+                        },
+                    )
+                });
+                let relative = target_value
+                    .filter(|_| matches!(op.addr, cpu::Addr::Rel | cpu::Addr::Rel16))
+                    .map(|(v, _)| format!("${v:06X}"));
+                if !full {
+                    state = if op.is_call() || op.ends_block() {
+                        State::default()
+                    } else {
+                        state.after(op)
+                    };
+                }
+                (op.len, op.text(relative.as_deref()), target_value)
+            })
+        };
+        let (len, text, target_value) = match decoded {
             Ok(op) => op,
             Err(error) => {
                 let (reason, size, message) = match error {
@@ -497,30 +539,14 @@ fn snes_window(
                 return Ok(window.stop(status, reason, message));
             }
         };
-        let pc = address as u32 + pos as u32;
         if full {
             window.next_address = Some(format!("0x{pc:x}"));
-            window.next_snes_mode = Some(state.mode());
+            window.next_snes_mode = Some(if graphics { fx.mode() } else { state.mode() });
             return Ok(window);
         }
-        let target_value = op.target(pc).map(|target| {
-            (
-                u64::from(target),
-                if op.is_call() {
-                    TargetKind::Call
-                } else if op.name == "per" {
-                    TargetKind::Address
-                } else {
-                    TargetKind::Branch
-                },
-            )
-        });
-        let relative = target_value
-            .filter(|_| matches!(op.addr, cpu::Addr::Rel | cpu::Addr::Rel16))
-            .map(|(v, _)| format!("${v:06X}"));
         window.instructions.push(Instruction {
-            observed: ObservedBytes::at(&mapped, pos, op.len),
-            instruction: op.text(relative.as_deref()),
+            observed: ObservedBytes::at(&mapped, pos, len),
+            instruction: text,
             immediates: Vec::new(),
             target: target_value.map(|(v, _)| format!("0x{v:x}")),
             target_kind: target_value.map(|(_, kind)| kind),
@@ -539,12 +565,7 @@ fn snes_window(
             resolved_name_inferred_from: None,
             resolved_value: None,
         });
-        state = if op.is_call() || op.ends_block() {
-            State::default()
-        } else {
-            state.after(op)
-        };
-        pos += op.len;
+        pos += len;
     }
 }
 

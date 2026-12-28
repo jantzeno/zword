@@ -82,6 +82,41 @@ are partial because undiscovered code can add routines and references.
 Names use headerless ROM offsets. References retain the encoded CPU address
 even when a query uses a mirror.
 
+## Follow Super FX launches
+
+For Super FX LoROM cartridges up to 2 MiB (types `$13–15` and `$1A`),
+`snes-analyze` and MCP `snes_analyze` return two IDs. Use `binary_id` for
+the 65C816 and `superfx_binary_id` for the graphics processor (GSU).
+Both views use the same headerless offsets and stable labels. The
+processor selected by the ID determines address mapping and decoding.
+
+Use the CPU site and graphics entry from one of the launch references
+in the exported project's `analysis.json`. Supply them as hexadecimal
+addresses in `site` and `entry`.
+
+```sh
+zword snes-analyze game.sfc
+# Set cpu and fx from binary_id and superfx_binary_id.
+zword callees "$cpu" "$site"
+zword callers "$fx" "$entry"
+zword xrefs "$fx" "$entry"
+zword instructions-at "$fx" "$entry" --count 8
+zword functions "$fx" --limit 16
+```
+
+A launch reference connects the CPU write to R15 with the GSU entry.
+The walk tracks the program bank and R15, including common launch
+wrappers reached through an identified ROM-to-WRAM copy loop. For
+relocated code, the reported CPU site is the ROM source address.
+Launch recognition and routine boundaries are inferred. The GSU walk
+tracks constant registers, LINK, branches, loops and one-byte delay
+slots. Unresolved register transfers, multi-byte delay slots and
+conflicting prefixes limit discovery. The trace format covers the CPU only.
+
+An interactive GSU window starts with no prefixes. Pass `next_snes_mode`
+back to preserve ALT, WITH and register selections across pages. Start at
+the prefix when decoding an alternate instruction directly.
+
 ## Export a WLA-DX project
 
 ```sh
@@ -103,12 +138,21 @@ are literal bytes so rebuilding after an edit does not repair checksums.
 For a prefixed input, Make builds the payload as `game.sfc` and prepends
 `src/copier.bin` to produce `game.smc`. The symbol file is `game.sym`.
 
+When Super FX instructions are found, Make also uses `wla-superfx` to
+assemble `src/gsu.asm`. CPU banks include only the corresponding ranges
+from the newly linked `gsu.bin`. The source shows individual prefix bytes
+as instructions and annotates affected instructions with their effective
+mnemonic. The summary reports CPU and Super FX instruction counts
+separately. `analysis.json` records up to 4,096 launch references.
+
 Discovery starts at valid vectors and follows direct calls and branches.
 A caller resumes on a matching return. The walk tracks balanced status
 saves, register constants, direct page, data bank, and bounded word tables.
 A same-bank short return after a long call leaves a saved bank byte.
 `analysis.json` lists up to 4,096 unresolved transfers under `candidates`.
-Source and target are CPU addresses. A `pointer_location` identifies the
+Addresses are in the originating processor's address space. A
+`gsu_register` candidate with a null target means the
+destination is unknown. A `pointer_location` identifies the
 operand location, which may be in RAM. It does not assert a destination. Indirect dispatch, nonstandard
 return sequences and ambiguous widths can leave large regions undiscovered.
 The walk limits call depth to 32 and uses the discovery candidate budget.
@@ -143,7 +187,7 @@ All numeric fields are hexadecimal. `status_mx` contains only the M and X flags
 with `#` are ignored. Each observation must match the ROM opcode and fit
 within a bank. Multiple modes at one offset must agree on length.
 Incompatible observations fail before the project is created.
-Trace data is local to this export. The [replay harness](../benchmarks/replay/snes-discovery/README.md)
+Only the selected export or saved view uses the trace. The [replay harness](../benchmarks/replay/snes-discovery/README.md)
 shows how to normalize existing captures and check boundaries.
 
 ## References
@@ -151,4 +195,6 @@ shows how to normalize existing captures and check boundaries.
 - [W65C816S instruction set and operation tables](https://www.westerndesigncenter.com/wdc/documentation/w65c816s.pdf)
 - [SNES cartridge header and checksum](https://snes.nesdev.org/wiki/ROM_header)
 - [SNES memory map](https://snes.nesdev.org/wiki/LoROM)
+- [Super FX registers and memory](https://sneslab.net/wiki/Super_FX)
+- [GSU instruction behavior in ares](https://github.com/ares-emulator/ares/blob/master/ares/component/processor/gsu/instructions.cpp)
 - [WLA-DX assembler directives](https://wla-dx.readthedocs.io/en/latest/asmdiv.html)

@@ -9,6 +9,8 @@ pub(crate) mod cpu;
 mod discovery;
 mod export;
 mod facts;
+mod graphics;
+pub(crate) mod gsu;
 mod mapping;
 pub mod nav;
 mod trace;
@@ -85,7 +87,7 @@ pub(crate) fn probe(file: &mut (impl Read + Seek), length: u64) -> io::Result<Op
             (end == BANK, mode & !0x10),
             (true, 0x20 | 0x22 | 0x23 | 0x43) | (false, 0x21)
         ) || !(5..=12).contains(&h[23])
-            || size % end != 0
+            || !size.is_multiple_of(end)
             || reset < 0x8000
             || reset == 0xffff
             || word(28) != !word(30)
@@ -114,6 +116,7 @@ pub(crate) fn probe(file: &mut (impl Read + Seek), length: u64) -> io::Result<Op
         }
         let unsupported = match (mapper, mode, h[22]) {
             ("hirom", 0x21 | 0x31, 0..=2) => None,
+            ("lorom", 0x20 | 0x30, 0x13..=0x15 | 0x1a) if size <= 0x200000 => None,
             (_, _, 0x13..=0x15 | 0x1a) => Some("Super FX disassembly is unsupported"),
             (_, 0x20 | 0x30 | 0x53, 0..=2) => None,
             _ => Some("unsupported SNES mapper or enhancement chip"),

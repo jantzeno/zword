@@ -224,3 +224,57 @@ fn unusual_map_byte_requires_an_exact_payload_checksum_and_size() {
     bytes[4] = 1;
     assert!(!check(&bytes));
 }
+
+#[test]
+fn superfx_prefixes_truncation_and_bank_wrap() {
+    use super::gsu::{Mode, decode};
+    for alt in 0..4 {
+        let mode = Mode {
+            alt,
+            ..Mode::default()
+        };
+        for opcode in 0..=255 {
+            let bytes = [opcode, 0xfe, 0x92];
+            let op = decode(&bytes, mode).unwrap();
+            assert!(!op.text().is_empty());
+            assert!(decode(&bytes[..op.len - 1], mode).is_err());
+            let next = mode.after(op);
+            assert_eq!(Mode::parse(Some(&next.mode())).unwrap(), next);
+        }
+    }
+    let base = Mode::default();
+    let alt = base.after(decode(&[0x3d], base).unwrap());
+    assert_eq!(decode(&[0xa3, 0x91], alt).unwrap().text(), "lms r3,($0122)");
+    assert_eq!(
+        decode(&[0x05, 0xfe], base).unwrap().target(0x01fffe),
+        Some(0x01fffe)
+    );
+    let with = base.after(decode(&[0x27], base).unwrap());
+    let mov = decode(&[0x13], with).unwrap();
+    assert_eq!(mov.text(), "move r3,r7");
+    assert_eq!(with.after(mov), base);
+    assert!(Mode::parse(Some("gsu-ffff")).is_err());
+}
+
+#[test]
+fn superfx_launch_mapping_and_conflicting_prefixes() {
+    let mut bytes = rom(4);
+    bytes[0x7fd6] = 0x13;
+    bytes[..16].copy_from_slice(&[
+        0x18, 0xfb, 0xc2, 0x10, 0xa9, 0, 0x8d, 0x34, 0x30, 0xa2, 0x20, 0x80, 0x8e, 0x1e, 0x30, 0x60,
+    ]);
+    // Taken BNE reaches the load directly, fallthrough applies ALT1.
+    bytes[32..39].copy_from_slice(&[8, 2, 1, 0x3d, 0xa0, 0x12, 0]);
+    let cart = probe(&mut Cursor::new(&bytes), bytes.len() as u64)
+        .unwrap()
+        .unwrap();
+    assert_eq!(cart.offset(0x001234), None);
+    assert_eq!(cart.gsu_offset(0x001234), Some(0x1234));
+    assert_eq!(cart.gsu_offset(0x418123), Some(0x18123));
+    assert_eq!(cart.gsu_offset(0x700010), None);
+    let d = super::discovery::discover(&cart, &bytes, None).unwrap();
+    assert!(d.cells[34].gsu.is_some());
+    assert_eq!(d.cells[36].size, 0);
+    assert_eq!(d.cells[37].size, 0);
+    assert_eq!(d.cells[36].issue, Some("ambiguous_gsu_prefix"));
+}
