@@ -721,6 +721,14 @@ fn snes_structured_branch_loop_and_instruction_view() {
         let text = normal["pseudocode"].as_str().unwrap();
         assert!(text.contains(expected), "{text}");
         if bytes[0] == 0xa2 {
+            let refs = cli(root, &["xrefs", id, "data_000020"]);
+            assert!(
+                refs["references"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["evidence"] == "indexed_base")
+            );
             assert!(
                 text.contains("data_000020[X]") && text.contains("VMDATAL"),
                 "{text}"
@@ -966,7 +974,21 @@ fn snes_asset_capture_review_and_local_gallery() {
     cli(root, &["snes-refine", id, "--edits", edits]);
     let ranges = cli(root, &["snes-data", id, "--limit", "1"]);
     let coverage = &ranges["coverage"];
-    assert_eq!(coverage["shared_bytes"], 4);
+    // Four bytes of the palette are shared. One text byte has an independent read.
+    assert_eq!(coverage["shared_bytes"], 5);
+    let read = cli(
+        root,
+        &[
+            "snes-assets",
+            id,
+            "--address",
+            "8040",
+            "--evidence",
+            "inferred",
+        ],
+    );
+    assert_eq!(read["assets"][0]["length"], 1);
+    assert_eq!(read["assets"][0]["source"], "operand_read");
     assert_eq!(coverage["conflict_bytes"], 2);
     assert_eq!(
         coverage["by_kind"]
@@ -978,6 +1000,14 @@ fn snes_asset_capture_review_and_local_gallery() {
         rom.len() as u64
     );
     assert_eq!(ranges["next_offset"], 1);
+    let annotated = cli(root, &["decompile", id, "0x8000", "--detail", "full"]);
+    assert!(
+        annotated["pseudocode"]
+            .as_str()
+            .unwrap()
+            .contains("asset cpu-msg"),
+        "{annotated}"
+    );
     let detail = cli(root, &["snes-asset", id, "cpu-msg"]);
     assert_eq!(detail["references"][0]["function"], "L000000");
     assert_eq!(
@@ -1016,4 +1046,62 @@ fn snes_asset_capture_review_and_local_gallery() {
         cli(root, &["snes-extract", id, "cpu-map", "--output", "single"])["assets"],
         3
     );
+}
+
+#[test]
+fn snes_structural_previews_and_explicit_raw_fallback() {
+    let tmp = Scratch::new("snes-layouts");
+    let root = &tmp.0;
+    let mut input = vec![0; 0x500];
+    input[0] = 0x60;
+    input[0x10..0x14].copy_from_slice(&[0x10, 0x80, 0x20, 0x80]);
+    input[0x20..0x24].copy_from_slice(&[1, 0, 0, 1]);
+    input[0x30..0x34].copy_from_slice(&[0, 0x12, 9, 0x12]);
+    input[0x40..0x45].copy_from_slice(&[0, 3, 0x82, 0, 0]);
+    input[0x45] = 255;
+    input[0x50] = 3;
+    input[0x100..0x104].copy_from_slice(&[255, 8, 0, 0xc0]);
+    input[0x300] = 3;
+    fs::write(root.join("rom"), snes(&input)).unwrap();
+    let saved = cli(root, &["snes-analyze", "rom"]);
+    let id = saved["binary_id"].as_str().unwrap();
+    let edits = r#"[
+      {"key":"dir","kind":"asset","address":"8010","length":4,"format":"script","params":{"bank":128}},
+      {"key":"terrain","kind":"asset","address":"8020","length":4,"format":"level","params":{"width":2,"height":2,"tiles":"cpu-tiles"}},
+      {"key":"samples","kind":"asset","address":"8030","length":4,"format":"directory"},
+      {"key":"stream","kind":"asset","address":"8040","length":6,"format":"raw","params":{"compression":"lc_lz2"}},
+      {"key":"loop","kind":"asset","address":"8050","length":9,"format":"brr","params":{"loop_offset":0}},
+      {"key":"tiles","kind":"asset","address":"8080","length":64,"format":"tiles4"},
+      {"key":"sprites","kind":"asset","address":"8100","length":544,"format":"oam","params":{"tiles":"cpu-tiles"}},
+      {"key":"packed","kind":"asset","address":"8400","length":64,"format":"mode7"},
+      {"key":"unmapped","kind":"asset","address":"8440","length":64,"format":"tilemap","params":{"width":4,"tiles":"cpu-missing"}}
+    ]"#;
+    cli(root, &["snes-refine", id, "--edits", edits]);
+    let result = cli(root, &["snes-extract", id, "--output", "out"]);
+    assert_eq!(result["diagnostics"], 1);
+    let read = |p: &str| fs::read(root.join("out").join(p)).unwrap();
+    let json = |p: &str| serde_json::from_slice::<Value>(&read(p)).unwrap();
+    assert_eq!(json("scripts/cpu-dir.json")["values"][1], 0x808020);
+    assert_eq!(
+        json("levels/cpu-terrain.json")["cells"],
+        serde_json::json!([1, 0, 0, 1])
+    );
+    assert_eq!(json("audio/cpu-samples.json")[0]["loop"], 0x1209);
+    assert_eq!(read("raw/cpu-stream.decoded"), [3, 3, 3, 3]);
+    let first = &json("sprites/cpu-sprites.json")[0];
+    assert_eq!(first["x"], -1);
+    assert_eq!(first["large"], true);
+    assert_eq!(first["flip_x"], true);
+    assert_eq!(first["flip_y"], true);
+    for path in [
+        "sprites/cpu-sprites.png",
+        "graphics/cpu-packed.png",
+        "levels/cpu-terrain.png",
+    ] {
+        assert!(read(path).starts_with(b"\x89PNG"));
+    }
+    let info = cli(root, &["snes-asset", id, "cpu-loop"]);
+    assert_eq!(info["decoded"]["audio"]["loop_sample"], 0);
+    assert_eq!(read("raw/cpu-unmapped.bin"), vec![0; 64]);
+    assert!(!root.join("out/tilemaps/cpu-unmapped.png").exists());
 }

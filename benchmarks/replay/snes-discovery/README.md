@@ -60,3 +60,22 @@ instructions. A matching rebuild alone cannot establish code boundaries.
 To retain the normalized observations, add `--save-trace /private/states.tsv`.
 Choose a new file outside the input and reference directories. Pass the
 result to `snes-export --trace` to repeat the analysis locally.
+## Optional data and asset checks
+
+Add `--assets` to export each view into a fresh temporary directory and
+verify that the physical partition covers the payload once. The replay
+compares every exported raw file with its input range, checks preview
+paths, PNG signatures and WAV lengths, and rejects bulk exports of
+unconfirmed ranges. It reports aggregate bytes, verified raw ranges,
+dependencies, diagnostics and overlap counts. The totals include the
+additional trace view when selected. A raw match verifies byte preservation
+only.
+
+With `--reference`, the optional `corpus/analysis/asset-inventory.tsv`
+and `asset-rom-coverage.tsv` supply known extents and data ranges for
+the trace view. The replay compares stream offsets in `decompress.tsv`
+and looks for matching sequences in `proof-vram.bin`, `proof-oam.bin`
+and `proof-cgram.bin` when present. It tests ranges of at least 16 bytes
+with four or more distinct byte values. Matching a snapshot cannot
+identify the source of a transfer or prove a format. The harness reads
+these files locally and prints counts only.

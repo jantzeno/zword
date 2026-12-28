@@ -433,23 +433,6 @@ pub(super) fn spc(rec: &InstructionRecord, site: &Site) -> Result<Lifted> {
         out.statement.indirect = c == 0x1f || c & 15 == 1;
         return Ok(out);
     }
-    if op.target.is_some() {
-        let cond = match c {
-            _ if c & 31 == 16 => condition(c).to_owned(),
-            _ if c & 15 == 3 => format!(
-                "{}bit(aram8({addr}), {})",
-                if c & 16 == 0 { "" } else { "!" },
-                c >> 5
-            ),
-            0x2e => format!("A != aram8({addr})"),
-            0xde => format!("A != aram8(dp(P, u8(0x{d:02X} + X)))"),
-            0x6e => format!("decrement8({addr}) != 0"),
-            0xfe => "--Y != 0".into(),
-            _ => return Ok(Lifted::opaque(rec, "SPC700 branch")),
-        };
-        out.transfer(site, false, Some(&cond), 16);
-        return Ok(out);
-    }
     // The upper sixteen bytes of page zero can be device registers. Avoid
     // duplicating those reads when expanding a value into flag expressions.
     let page = site.input.dp;
@@ -476,7 +459,7 @@ pub(super) fn spc(rec: &InstructionRecord, site: &Site) -> Result<Lifted> {
                 displacement: if index.is_none() && abs.is_some() {
                     0
                 } else {
-                    address.into()
+                    abs.unwrap_or(address).into()
                 },
                 address_bits: 16,
                 absolute: abs.filter(|_| index.is_none()).map(Into::into),
@@ -485,11 +468,76 @@ pub(super) fn spc(rec: &InstructionRecord, site: &Site) -> Result<Lifted> {
         })
     };
     let direct_mem = |x: u8| mem(x.into(), true, None);
+    if op.target.is_some() {
+        let cond = match c {
+            _ if c & 31 == 16 => condition(c).to_owned(),
+            _ if c & 15 == 3 => format!(
+                "{}bit(aram8({addr}), {})",
+                if c & 16 == 0 { "" } else { "!" },
+                c >> 5
+            ),
+            0x2e => format!("A != aram8({addr})"),
+            0xde => format!("A != aram8(dp(P, u8(0x{d:02X} + X)))"),
+            0x6e => format!("decrement8({addr}) != 0"),
+            0xfe => "--Y != 0".into(),
+            _ => return Ok(Lifted::opaque(rec, "SPC700 branch")),
+        };
+        if c & 31 == 16 {
+            out.transfer(site, false, Some(&cond), 16);
+        } else if let (Some((target, name)), Some(next)) = (site.single(), site.next) {
+            out.statement.condition = Some(cond.clone());
+            out.statement.code = format!("if ({cond}) goto {name};");
+            let input = match c {
+                0xfe => Some(loc("Y", 8)),
+                0xde => None,
+                _ => direct_mem(d),
+            };
+            if let Some(src) = input {
+                let x = read(src.clone());
+                let taken = match c {
+                    0xfe | 0x6e => {
+                        let v = binary(B::Subtract, x, k(1, 8), 8);
+                        out.write(src, v.clone());
+                        flag(Pred::Ne, v, k(0, 8))
+                    }
+                    0x2e => flag(Pred::Ne, r("A", 8), x),
+                    _ => binary(B::Xor, bit(x, c >> 5, 8), k(u64::from(c & 16 != 0), 1), 1),
+                };
+                let value = test(Pred::Ne, taken, k(0, 1), k(target, 16), k(next, 16), 16);
+                out.ir.effects.push(Effect::Branch {
+                    target: crate::ir::ControlTarget::Indirect { value },
+                    condition: None,
+                });
+            } else {
+                out.bounded("indexed or device branch operand", &[], true);
+            }
+        } else {
+            out.transfer(site, false, Some(&cond), 16);
+        }
+        return Ok(out);
+    }
     let arg = match c {
         0x8f => direct_mem(h),
         0x1e | 0x5e | 0x0e | 0x4e | 0xc9 | 0xe9 | 0xcc | 0xec => mem(w, false, None),
         _ if matches!(c & 31, 5 | 12) => mem(w, false, None),
         _ if c & 31 == 6 => mem(0, true, Some("X")),
+        _ if matches!(c & 31, 0x15 | 0x16) && (0x0100..=0xff00).contains(&w) => {
+            Some(Location::Memory {
+                bits: 8,
+                address: EffectiveAddressParts {
+                    segment: None,
+                    linear_bits: None,
+                    base: None,
+                    index: Some(reg(if c & 31 == 0x15 { "X" } else { "Y" }, 8)),
+                    index_signed: false,
+                    scale: 1,
+                    displacement: w.into(),
+                    address_bits: 16,
+                    absolute: None,
+                }
+                .into(),
+            })
+        }
         _ if matches!(c & 31, 7 | 0x14..=0x17 | 0x1b) || matches!(c, 0xd9 | 0xf9) => None,
         _ => direct_mem(d),
     };
@@ -516,6 +564,66 @@ pub(super) fn spc(rec: &InstructionRecord, site: &Site) -> Result<Lifted> {
         out.nz(v, 8);
     };
     match c {
+        0xba | 0xda | 0x1a | 0x3a | 0x5a | 0x7a | 0x9a => {
+            if let (Some(lo), Some(hi)) = (direct_mem(d), direct_mem(d.wrapping_add(1))) {
+                let join = |lo, hi| {
+                    binary(
+                        B::Or,
+                        extend(lo, 16),
+                        binary(B::ShiftLeft, extend(hi, 16), k(8, 16), 16),
+                        16,
+                    )
+                };
+                let ya = join(r("A", 8), r("Y", 8));
+                let word = join(read(lo.clone()), read(hi.clone()));
+                let v = match c {
+                    0xba => word,
+                    0xda => ya,
+                    0x1a | 0x3a => binary(
+                        if c == 0x1a { B::Subtract } else { B::Add },
+                        word,
+                        k(1, 16),
+                        16,
+                    ),
+                    0x5a => {
+                        out.set("C", 1, flag(Pred::Geu, ya.clone(), word.clone()));
+                        binary(B::Subtract, ya, word, 16)
+                    }
+                    _ => {
+                        let low = |x| binary(B::And, x, k(4095, 16), 16);
+                        let h = if c == 0x9a {
+                            flag(Pred::Geu, low(ya.clone()), low(word.clone()))
+                        } else {
+                            bit(
+                                binary(B::Add, low(ya.clone()), low(word.clone()), 16),
+                                12,
+                                16,
+                            )
+                        };
+                        out.set("H", 1, h);
+                        arithmetic(&mut out, ya, word, 16, c == 0x9a, false)
+                    }
+                };
+                if c != 0xda {
+                    out.nz(v.clone(), 16);
+                }
+                if c != 0x5a {
+                    let (lo, hi) = if matches!(c, 0x1a | 0x3a | 0xda) {
+                        (lo, hi)
+                    } else {
+                        (loc("A", 8), loc("Y", 8))
+                    };
+                    out.write(lo, binary(B::And, v.clone(), k(255, 16), 8));
+                    out.write(hi, binary(B::ShiftRight, v, k(8, 16), 8));
+                }
+            } else {
+                out.bounded(
+                    "SPC700 device word access",
+                    &["A", "Y", "N", "V", "Z", "C", "H"],
+                    true,
+                );
+            }
+        }
         0xed => out.set("C", 1, binary(B::Xor, r("C", 1), k(1, 1), 1)),
         0xe0 => {
             out.set("V", 1, k(0, 1));
@@ -550,6 +658,21 @@ pub(super) fn spc(rec: &InstructionRecord, site: &Site) -> Result<Lifted> {
             out.set("A", 8, binary(B::And, v, k(255, 16), 8));
             out.set("Y", 8, high.clone());
             out.nz(high, 8);
+        }
+        0xaf | 0xbf => {
+            out.write(loc("X", 8), binary(B::Add, r("X", 8), k(1, 8), 8));
+            if let Some(m) = mem(0, true, Some("X")) {
+                if c == 0xaf {
+                    out.write(m, r("A", 8));
+                } else {
+                    out.set("A", 8, read(m.clone()));
+                    out.nz(read(m), 8);
+                }
+            } else if c == 0xaf {
+                out.bounded("indirect device store", &[], true);
+            } else {
+                out.bounded("indirect device load", &["A", "N", "Z"], true);
+            }
         }
         0x8f | 0xfa => {
             if let (Some(dst), Some(src)) = (

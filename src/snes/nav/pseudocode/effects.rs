@@ -618,7 +618,8 @@ pub(super) fn cpu(rec: &InstructionRecord, site: &Site) -> Result<Lifted> {
             } else {
                 format!("push{bits}({name});")
             };
-            if f.state.e == Some(false) && !matches!(n, "php" | "plp" | "pei" | "per") {
+            let emulated = f.state.e == Some(true);
+            if f.state.e.is_some() && (!emulated || bits == 8) && n != "pei" {
                 let delta = u64::from(bits / 8);
                 let a = EffectiveAddressParts {
                     segment: None,
@@ -635,27 +636,78 @@ pub(super) fn cpu(rec: &InstructionRecord, site: &Site) -> Result<Lifted> {
                     address: a.into(),
                     bits: bits.into(),
                 };
+                let flags = ["C", "Z", "I", "decimal", "P.X", "P.M", "V", "N"];
                 if pop {
-                    out.set(reg, bits, read(mem.clone()));
-                    out.nz(read(mem), bits);
+                    let mut value = read(mem);
+                    if emulated {
+                        let wrapped = Location::Memory {
+                            address: EffectiveAddressParts {
+                                segment: None,
+                                linear_bits: None,
+                                base: None,
+                                index: None,
+                                index_signed: false,
+                                scale: 1,
+                                displacement: 0,
+                                address_bits: 16,
+                                absolute: Some(0x100),
+                            }
+                            .into(),
+                            bits: 8,
+                        };
+                        value = test(Pred::Eq, r("S", 8), k(255, 8), read(wrapped), value, 8);
+                    }
+                    if n == "plp" {
+                        for (i, flag) in flags.iter().enumerate() {
+                            if !emulated || !matches!(i, 4 | 5) {
+                                out.set(flag, 1, bit(value.clone(), i as u8, 8));
+                            }
+                        }
+                        if !emulated {
+                            for root in ["X", "Y"] {
+                                out.set(
+                                    root,
+                                    16,
+                                    test(
+                                        Pred::Ne,
+                                        bit(value.clone(), 4, 8),
+                                        k(0, 1),
+                                        extend(r(root, 8), 16),
+                                        r(root, 16),
+                                        16,
+                                    ),
+                                );
+                            }
+                        }
+                    } else {
+                        out.set(reg, bits, value.clone());
+                        out.nz(value, bits);
+                    }
                 } else {
-                    out.write(
-                        mem,
-                        if n == "pea" {
-                            k(v.into(), 16)
-                        } else {
-                            r(reg, bits)
-                        },
-                    );
+                    let value = match n {
+                        "php" => flags.iter().enumerate().fold(k(0, 8), |packed, (i, flag)| {
+                            let x = if emulated && matches!(i, 4 | 5) {
+                                k(1, 8)
+                            } else {
+                                extend(r(flag, 1), 8)
+                            };
+                            binary(B::Or, packed, binary(B::ShiftLeft, x, k(i as u64, 8), 8), 8)
+                        }),
+                        "pea" => k(v.into(), 16),
+                        "per" => k((rec.address + 3 + u64::from(v)) & 65535, 16),
+                        _ => r(reg, bits),
+                    };
+                    out.write(mem, value);
                 }
+                let sp_bits = if emulated { 8 } else { 16 };
                 out.set(
                     "S",
-                    16,
+                    sp_bits,
                     binary(
                         if pop { B::Add } else { B::Subtract },
-                        r("S", 16),
-                        k(delta, 16),
-                        16,
+                        r("S", sp_bits),
+                        k(delta, sp_bits),
+                        sp_bits,
                     ),
                 );
             } else {

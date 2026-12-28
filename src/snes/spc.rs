@@ -285,6 +285,28 @@ pub(super) fn discover(cart: &Cartridge, ram: &[u8]) -> Result<Discovery> {
         if let Some(access) = io(ram, p, page == Some(0)) {
             edges.insert(access);
         }
+        let op = ram[p];
+        let operand = ram.get(p + 1).copied().unwrap_or_default();
+        let direct =
+            matches!(op, 0xe4 | 0xf8 | 0xeb | 0x3e | 0x7e | 0x2e) || op < 0xc0 && op & 31 == 4;
+        let absolute = matches!(op, 0xe5 | 0xe9 | 0xec | 0x1e | 0x5e) || op < 0xc0 && op & 31 == 5;
+        let location = if direct {
+            page.map(|x| x | u16::from(operand))
+        } else if absolute {
+            ram.get(p + 2).map(|&hi| u16::from_le_bytes([operand, hi]))
+        } else {
+            None
+        };
+        if let Some(address) = location
+            && !(0xf0..=0xff).contains(&address)
+        {
+            edges.insert(Edge {
+                source: p as u32,
+                target: address.into(),
+                kind: "data",
+                evidence: "aram_read",
+            });
+        }
         inputs.insert(
             p,
             super::discovery::Inputs {

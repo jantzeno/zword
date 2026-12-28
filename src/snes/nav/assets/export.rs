@@ -184,7 +184,10 @@ impl Index {
                 item["diagnostic"] = json!(reason);
                 failures += 1;
             }
-            let refs = self.references(&c, a).take(33).collect::<Vec<_>>();
+            let refs = self
+                .references(&c, a.offset..a.end())
+                .take(33)
+                .collect::<Vec<_>>();
             item["more_references"] = json!(refs.len() > 32);
             item["references"] = Value::Array(refs.into_iter().take(32).collect());
             cards.push_str(&card(a, &item));

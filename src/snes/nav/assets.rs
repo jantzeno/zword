@@ -127,6 +127,7 @@ pub(super) fn capture(root: &Path, id: &str, rom: &str, index: &Index) -> Result
                     e.access.as_str(),
                     "read" | "write" | "transfer" | "snapshot"
                 )
+                && (e.access != "snapshot" || e.bytes.is_some())
                 && e.length > 0
                 && e.length <= max
                 && e.target <= max - e.length
@@ -222,8 +223,26 @@ pub struct Filter {
     pub limit: usize,
 }
 impl Index {
-    pub(super) fn has_asset(&self, key: &str) -> bool {
-        self.catalog().assets.contains_key(key)
+    pub(super) fn asset_refs(
+        &self,
+        key: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Option<Value>> {
+        let c = self.catalog();
+        let range = if let Some(a) = c.assets.get(key) {
+            a.offset..a.end()
+        } else if let Some(hex) = key.strip_prefix("data_").filter(|s| s.len() == 6)
+            && let Ok(p) = usize::from_str_radix(hex, 16)
+            && p < self.cart.rom_bytes
+            && c.refs.contains_key(&p)
+        {
+            p..p + 1
+        } else {
+            return Ok(None);
+        };
+        self.page("references", offset, limit, self.references(&c, range))
+            .map(Some)
     }
     fn catalog(&self) -> Catalog {
         let mut c = Catalog::default();
@@ -350,9 +369,48 @@ impl Index {
                 }
             }
         }
+        // A proven byte/word read says nothing about the array's full length.
+        let mut reads = BTreeSet::new();
         for e in self.code.edges.iter().filter(|e| e.kind == "data") {
-            if let Some((_, q)) = endpoints(cart, e) {
-                c.refs.entry(q).or_default().insert((e.source, e.evidence));
+            let Some((p, q)) = endpoints(cart, e) else {
+                continue;
+            };
+            c.refs.entry(q).or_default().insert((e.source, e.evidence));
+            if e.evidence != "operand"
+                || !cells[p].is_start()
+                || cells[p].gsu.is_some()
+                || cart.spc.is_some()
+            {
+                continue;
+            }
+            let Some(f) = self.code.inputs.get(&p) else {
+                continue;
+            };
+            let Ok(op) = crate::snes::cpu::decode(&rom[p..], f.state) else {
+                continue;
+            };
+            let width = match op.name {
+                "ldx" | "ldy" | "cpx" | "cpy" => f.state.x,
+                "lda" | "adc" | "sbc" | "and" | "ora" | "eor" | "cmp" | "bit" => f.state.m,
+                _ => continue,
+            };
+            let Some(narrow) = width else { continue };
+            let n = if narrow { 1 } else { 2 };
+            if cart.offset(e.target + n as u32 - 1) == Some(q + n - 1)
+                && !cells[q].manual
+                && !cells[q].pointer
+            {
+                let proc = architecture(cart, false, cells[p].sa1);
+                reads.insert(q);
+                c.add(Asset::new(
+                    self,
+                    q,
+                    n,
+                    "raw",
+                    "inferred",
+                    proc,
+                    json!("operand_read"),
+                ));
             }
         }
         for (&p, f) in &self.code.inputs {
@@ -476,7 +534,7 @@ impl Index {
                     json!("printable_terminated"),
                 ));
             }
-            if !cells[p].manual && !cells[p].pointer {
+            if !reads.contains(&p) && !cells[p].manual && !cells[p].pointer {
                 c.add(Asset::new(
                     self,
                     p,
@@ -501,8 +559,12 @@ impl Index {
         c
     }
 
-    fn references<'a>(&'a self, c: &'a Catalog, a: &Asset) -> impl Iterator<Item = Value> + 'a {
-        c.refs.range(a.offset..a.end()).flat_map(move |(&p,refs)|refs.iter().map(move |&(pc,evidence)|{
+    fn references<'a>(
+        &'a self,
+        c: &'a Catalog,
+        range: std::ops::Range<usize>,
+    ) -> impl Iterator<Item = Value> + 'a {
+        c.refs.range(range).flat_map(move |(&p,refs)|refs.iter().map(move |&(pc,evidence)|{
             let owner=self.cart.offset(pc).and_then(|q|self.owner(q));
             json!({"site":format!("0x{pc:06X}"),"offset":p,"evidence":evidence,"function":owner.map(|q|self.name(q))})
         }))
@@ -539,7 +601,12 @@ impl Index {
     pub fn asset(&self, key: &str, offset: usize, limit: usize) -> Result<Value> {
         let c = self.catalog();
         let a = c.assets.get(key).context("unknown asset key")?;
-        let mut out = self.page("references", offset, limit, self.references(&c, a))?;
+        let mut out = self.page(
+            "references",
+            offset,
+            limit,
+            self.references(&c, a.offset..a.end()),
+        )?;
         out["asset"] = json!(a);
         let (preview, diagnostic) = self.previews(&c, a);
         out["decoded"] = preview.metadata;

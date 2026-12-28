@@ -1,5 +1,6 @@
 """Local SNES replay. Never writes in the ROM or reference directories."""
 import argparse
+import csv
 from collections import Counter
 import hashlib
 import json
@@ -7,6 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import wave
 from tempfile import TemporaryDirectory
 
 
@@ -138,13 +140,118 @@ def check_graphics(run, path, project, summary):
     raise ValueError('no launch with a resolved caller and graphics entry')
 
 
-def replay(cli, root, tmp, ref, save_trace, snapshots, pseudocode):
+def audit_assets(project, assets, payload, metrics):
+    """Optional external evidence. Never import labels or change candidate status."""
+    root = project / 'corpus' / 'analysis'
+    inventory = root / 'asset-inventory.tsv'
+    coverage = root / 'asset-rom-coverage.tsv'
+    if not inventory.is_file() or not coverage.is_file():
+        return
+    known = set()
+    with inventory.open() as stream:
+        for row in csv.DictReader(stream, delimiter='\t'):
+            try:
+                p, n = int(row['rom_offset'], 16), int(row['source_bytes'])
+            except ValueError:
+                continue
+            if n > 0 and 0 <= p <= len(payload) - n:
+                known.add((p, n))
+    mapped = bytearray(len(payload))
+    with coverage.open() as stream:
+        for row in csv.DictReader(stream, delimiter='\t'):
+            start, end = int(row['start'], 16), int(row['end_exclusive'], 16)
+            require(0 <= start <= end <= len(mapped), 'invalid reference coverage')
+            if row['source_type'] == 'data':
+                mapped[start:end] = b'\1' * (end - start)
+    # An identical byte sequence in a snapshot is corroboration only. Do
+    # not infer a codec, layer, or DMA provenance from a substring match.
+    corpus = project / 'corpus'
+    proof = []
+    for space, size in [('vram', 65536), ('oam', 544), ('cgram', 512)]:
+        for path in sorted(corpus.rglob(f'proof-{space}.bin'))[:64]:
+            if path.is_file() and not path.is_symlink() and path.stat().st_size == size:
+                proof.append(path.read_bytes())
+    streams = set()
+    for path in sorted(corpus.rglob('decompress.tsv'))[:64]:
+        if path.is_symlink() or path.stat().st_size > 8 * 1024 * 1024:
+            continue
+        with path.open() as stream:
+            for row in csv.DictReader(stream, delimiter='\t'):
+                if row.get('start_cycle') and row.get('rom_offset'):
+                    streams.add(int(row['rom_offset'], 16))
+    metrics['snapshot_ranges_checked'] += 0
+    metrics['snapshot_range_matches'] += 0
+    metrics['reference_extents'] += len(known)
+    metrics['capture_stream_starts'] += len(streams)
+    metrics['memory_snapshots'] += len(proof)
+    metrics['identified_stream_starts'] += len(streams.intersection(a['offset'] for a in assets))
+    for a in assets:
+        p, n = a['offset'], a['length']
+        if n >= 16 and len(set(payload[p:p+n])) >= 4:
+            metrics['snapshot_ranges_checked'] += 1
+            metrics['snapshot_range_matches'] += any(payload[p:p+n] in image for image in proof)
+        metrics['reference_checked'] += 1
+        metrics['reference_data_ranges'] += all(mapped[p:p+n])
+        metrics['reference_exact_extents'] += (p, n) in known
+
+
+def replay(cli, root, tmp, ref, save_trace, snapshots, pseudocode, assets):
     def run(*args):
         out = subprocess.run([cli, *args], cwd=tmp, capture_output=True, text=True)
         require(out.returncode == 0, f'{args[0]} failed')
         return json.loads(out.stdout)
 
     metrics = Counter()
+    data = Counter()
+
+    def catalog(saved, payload, check_reference=False):
+        view = saved['binary_id']
+        coverage = run('snes-data', view, '--limit', '1')['coverage']
+        require(sum(coverage['by_kind'].values()) == len(payload) == coverage['bytes'],
+                'physical byte totals differ')
+        data.update(coverage['by_kind'])
+        for name in ('shared_bytes', 'conflict_bytes', 'assets', 'transfers', 'catalog_limited'):
+            data[name] += coverage[name]
+        with TemporaryDirectory(dir=tmp) as work:
+            out = Path(work) / 'assets'
+            result = run('snes-extract', view, '--output', out)
+            manifest = json.loads((out / 'manifest.json').read_bytes())
+            require(json.loads((out / 'coverage.json').read_bytes()) == coverage,
+                    'export coverage differs')
+            require(manifest['binary_id'] == view and (out / 'index.html').is_file(),
+                    'missing gallery or wrong recipe')
+            rows = manifest['assets']
+            require(result['assets'] == len(rows), 'export count differs')
+            data['previews'] += result['previews']
+            data['diagnostics'] += result['diagnostics']
+            keys = {a['key'] for a in rows}
+            require(len(keys) == len(rows), 'duplicate key')
+            for a in rows:
+                require(a['evidence'] != 'candidate' and not a['conflict'],
+                        'unconfirmed asset exported')
+                start = a['offset']
+                end = start + a['length']
+                require(0 <= start < end <= len(payload), 'bad asset extent')
+                for ext, file in a['files'].items():
+                    path = out / file
+                    require(path.resolve().is_relative_to(out) and path.is_file(),
+                            'missing or external preview')
+                    if ext == 'raw':
+                        require(path.read_bytes() == payload[start:end], 'raw range differs')
+                    elif ext == 'wav':
+                        with wave.open(str(path), 'rb') as wav:
+                            require(wav.getnframes() == a['decoded']['audio']['samples'],
+                                    'incorrect sample count')
+                    elif ext == 'png':
+                        require(path.read_bytes().startswith(b'\x89PNG\r\n\x1a\n'), 'bad PNG')
+                data['verified_ranges'] += 1
+                data[a['evidence'] + '_ranges'] += 1
+                data['unresolved_dependencies'] += sum(
+                    bool(a['params'].get(k)) and a['params'][k] not in keys
+                    for k in ('tiles', 'palette'))
+            if check_reference:
+                audit_assets(ref[1], rows, payload, data)
+
 
     def sample(saved):
         if not pseudocode:
@@ -206,7 +313,7 @@ def replay(cli, root, tmp, ref, save_trace, snapshots, pseudocode):
                 f'input {number} failed header or checksum validation')
         family = hardware(info['snes'])
         require(not info['snes'].get('unsupported'), f'input {number} unexpectedly unsupported')
-        if family == 'SA-1' or pseudocode:
+        if family == 'SA-1' or pseudocode or assets:
             saved = run('snes-analyze', path)
             sample(saved)
         if family == 'SA-1':
@@ -217,6 +324,8 @@ def replay(cli, root, tmp, ref, save_trace, snapshots, pseudocode):
         raw = path.read_bytes()
         offset = info['snes']['prefix_bytes']
         prefix, rom = raw[:offset], raw[offset:]
+        if assets:
+            catalog(saved, rom)
         static, summary = build(path, rom, prefix)
         rebuilt[family] += 1
         digest = hashlib.sha256(rom).digest()
@@ -227,8 +336,11 @@ def replay(cli, root, tmp, ref, save_trace, snapshots, pseudocode):
         trace = tmp / 'states.tsv'
         expected, states = reference(project, rom, trace, len(rom) // summary['banks'])
         traced, evidence = build(path, rom, prefix, trace)
-        if pseudocode:
-            sample(run('snes-analyze', path, '--trace', trace))
+        if pseudocode or assets:
+            saved = run('snes-analyze', path, '--trace', trace)
+            sample(saved)
+            if assets:
+                catalog(saved, rom, True)
         require(evidence['observed_states'] == len(states), 'wrong number of CPU states')
         observed = {r[0] for r in states}
         require(evidence['observed_starts'] == len(observed), 'wrong number of observed starts')
@@ -252,6 +364,8 @@ def replay(cli, root, tmp, ref, save_trace, snapshots, pseudocode):
         for path in captures:
             saved = run('snes-analyze', path.resolve())
             sample(saved)
+            if assets:
+                catalog(saved, path.read_bytes()[256:65792])
             require(saved['architecture'] == 'spc700', 'wrong snapshot architecture')
             with TemporaryDirectory(dir=tmp) as work:
                 sound = Path(work) / 'sound'
@@ -263,6 +377,8 @@ def replay(cli, root, tmp, ref, save_trace, snapshots, pseudocode):
                         'snapshot rebuild differs')
         print(len(captures), 'SPC snapshots rebuilt byte for byte')
 
+    if assets:
+        print('assets', json.dumps(data, sort_keys=True))
     if pseudocode:
         require(metrics, 'no eligible pseudocode samples')
         print('pseudocode', json.dumps(metrics, sort_keys=True))
@@ -277,10 +393,11 @@ if __name__ == '__main__':
     parser.add_argument('--save-trace', type=Path, help='keep normalized states at a new TSV path')
     parser.add_argument('--pseudocode', type=int, default=0, metavar='N',
                         help='sample up to N eligible routines per view (1..32)')
+    parser.add_argument('--assets', action='store_true', help='audit physical coverage and exported ranges')
     args = parser.parse_args()
     if not 0 <= args.pseudocode <= 32:
         parser.error('pseudocode sample must be between 0 and 32')
     if args.save_trace and not args.reference:
         parser.error('--save-trace requires --reference')
     with TemporaryDirectory(prefix='zword-snes-') as tmp:
-        replay(args.cli.resolve(), args.snes_directory.resolve(), Path(tmp), args.reference, args.save_trace, args.snapshots, args.pseudocode)
+        replay(args.cli.resolve(), args.snes_directory.resolve(), Path(tmp), args.reference, args.save_trace, args.snapshots, args.pseudocode, args.assets)

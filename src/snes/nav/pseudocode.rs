@@ -23,7 +23,7 @@ mod effects;
 mod render;
 mod special;
 
-const VERSION: u8 = 4;
+const VERSION: u8 = 5;
 const MAX_INSNS: usize = 4096;
 
 #[derive(Clone, Copy, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -217,9 +217,36 @@ impl Index {
             let mut returned = false;
             let mut regs = BTreeSet::new();
             let mut notes = BTreeSet::new();
+            let asset_notes = |notes: &mut BTreeSet<String>, q: usize| {
+                for (key, (base, len, _, _)) in &self.cart.review.assets {
+                    if notes.len() >= 8 {
+                        break;
+                    }
+                    if (*base..*base + *len).contains(&q) {
+                        notes.insert(format!("asset {key} + 0x{:X}", q - *base));
+                    }
+                }
+            };
             for e in outgoing.remove(&p).unwrap_or_default() {
                 if e.evidence == "dma_source" {
                     notes.insert(format!("DMA source 0x{:06X}", e.target));
+                    if let Some(q) = self.cart.offset(e.target) {
+                        asset_notes(&mut notes, q);
+                    }
+                    for t in self
+                        .code
+                        .transfers
+                        .iter()
+                        .filter(|t| t.pc == e.source && t.source == e.target && !t.reverse)
+                        .take(8)
+                    {
+                        if let Some(n) = t.count {
+                            notes.insert(format!(
+                                "DMA{} mode {} · {n} bytes · step {}",
+                                t.channel, t.mode, t.step
+                            ));
+                        }
+                    }
                     continue;
                 }
                 if e.kind == "hardware" {
@@ -264,6 +291,7 @@ impl Index {
                 let dest = pc(q);
                 match e.kind {
                     "data" => {
+                        asset_notes(&mut notes, q);
                         if site.input.effective == Some(e.target) {
                             site.data_label = Some(
                                 self.cart
@@ -319,7 +347,6 @@ impl Index {
             if regs.len() == 1 {
                 site.register = regs.pop_first();
             }
-            site.notes = notes.into_iter().collect();
             let size = usize::from(c.size);
             let b = &self.rom[p..p + size];
             let (text, flow) = if let Some(mode) = c.gsu {
@@ -374,6 +401,7 @@ impl Index {
                     && let Some(q) = self.cart.offset(pc)
                     && self.code.cells[q].size == 0
                 {
+                    asset_notes(&mut notes, q);
                     site.indexed = Some((
                         pc,
                         self.cart
@@ -401,6 +429,7 @@ impl Index {
                     },
                 )
             };
+            site.notes = notes.into_iter().collect();
             successors.sort_unstable();
             successors.dedup();
             if !matches!(flow, "return" | "trap") && successors.is_empty() {
@@ -806,6 +835,43 @@ mod tests {
                 })
             }
             _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn snes_stack_pages_and_sound_branches_preserve_known_effects() {
+        let mut site = Site::default();
+        for emulated in [true, false] {
+            site.input.state = cpu::State::observed(emulated, 48);
+            for opcode in [0x08, 0x28, 0x48, 0x68] {
+                let saved = effects::cpu(&record(&[opcode]), &site).unwrap();
+                assert_eq!(saved.ir.status, LiftStatus::Exact);
+                assert!(saved.ir.effects.iter().any(|e|matches!(e,Effect::Write{destination:Location::Register{slice},..} if slice.root=="S" && slice.bits==if emulated{8}else{16})));
+            }
+        }
+        site.targets.insert(0x8000, "repeat".into());
+        site.next = Some(0x8002);
+        let lowered = special::spc(&record(&[0xfe, 0xfe]), &site).unwrap();
+        assert_eq!(lowered.ir.status, LiftStatus::Exact);
+        assert!(matches!(
+            lowered.ir.effects.as_slice(),
+            [Effect::Write { .. }, Effect::Branch { .. }]
+        ));
+        for code in [0x1a, 0x3a, 0x5a, 0x7a, 0x9a, 0xba, 0xda] {
+            assert_eq!(
+                special::spc(&record(&[code, 0x20]), &site)
+                    .unwrap()
+                    .ir
+                    .status,
+                LiftStatus::Exact
+            );
+            assert_eq!(
+                special::spc(&record(&[code, 0xef]), &site)
+                    .unwrap()
+                    .ir
+                    .status,
+                LiftStatus::Partial
+            );
         }
     }
 

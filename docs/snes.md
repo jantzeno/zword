@@ -142,7 +142,8 @@ zword decompile "$view" L000000 --evidence
 Hardware references distinguish reads, writes and read-modify-write
 instructions when the bank and effective address are known. DMA setup
 can identify a source address and the first destination register.
-These references alone do not classify the source bytes. Check
+When known, pseudocode includes the channel, count, transfer mode and
+source step. The data catalog keeps speculative formats separate. Check
 `analysis.json` for register accesses and DMA sources.
 
 Use `decompile` on a discovered routine by name or address. Select the
@@ -159,8 +160,13 @@ zword read-semantic-document "$view" "$entry" "$pin" ssa
 ```
 
 The default `structured` style combines a comparison and a branch when
-the flag definition reaches the branch. Simple single-entry regions can
-become `if`, `else`, `while` or `do` blocks. A switch lists known
+the flag definition reaches the branch. Single-entry regions can become
+nested `if`, `else`, `while` or `do` blocks. A recognized zero-based X or Y
+loop with a guaranteed first iteration can become a `for` loop. Indexed
+ROM reads use `data_XXXXXX` names based on payload offsets. Pass the name
+to `xrefs` to inspect reads and potential indexed bases. Reviewed assets
+appear in notes at referencing instructions. Short, straight-line
+callees may show incoming registers and a summary of writes. A switch lists known
 destination addresses and keeps a default for unknown targets. Other
 edges remain jumps. Choose `instruction` for one labeled line per
 recorded instruction. MCP `decompile` accepts `snes_style` with the
@@ -183,7 +189,8 @@ Super FX output uses the saved ALT and register selectors. A transfer
 marked `after_delay` evaluates the condition before the slot and transfers
 after it. SPC700 output uses the snapshot's 16-bit address space and
 keeps direct-page selection explicit when unknown. Look for `gap`
-comments and diagnostics on operations such as decimal arithmetic,
+comments in structured text and detailed reasons in diagnostics or the
+instruction view on operations such as decimal arithmetic,
 device effects, unknown call clobbers and unsupported instructions.
 Rendered code is partial even if all recorded instructions have effects.
 
@@ -197,6 +204,126 @@ documents retain the machine effects and definitions. In the SSA
 document, `snes_origins` maps token origin IDs to instruction indexes
 and their addresses. Coverage counts instructions independently of how
 many lines a structured region uses.
+
+## Browse data and extract assets
+
+```sh
+zword snes-analyze input.sfc
+zword snes-data "$view" --offset 0 --limit 20
+zword snes-assets "$view" --evidence candidate
+zword snes-assets "$view" --kind palette --address 0x008120
+zword snes-asset "$view" "$key"
+zword xrefs "$view" "$key"
+zword snes-extract "$view" --output gallery
+zword snes-extract "$view" "$key" --revision 1 --output selected
+```
+
+Use the returned `binary_id` for `view`. A raw input ID gives static discovery
+without review decisions. The four asset commands accept `--revision` for a
+saved view. List filters include `--kind`, `--processor`, `--address` (hex) and
+`--evidence`. Page with `--offset` and `--limit` (1–256). The detail command
+pages references and reports dependencies, preview sizes and diagnostics.
+
+`snes-data` partitions the payload into code, header, data and unknown
+ranges. Each byte counts once. `shared_bytes` and `conflict_bytes` are
+additional measures of overlap. A range lists up to 32 logical owners.
+Use `snes-assets --address` for all matching assets. For SPC, offsets start
+at ARAM byte zero and file offsets include the 256-byte prefix.
+
+`snes-assets` lists logical ranges by stable key. Evidence can be
+`reviewed`, `observed`, `inferred` or `candidate`. Unknown physical ranges can
+also be filtered by `unknown`. A known read proves only its operand width.
+A DMA reference can establish a contiguous source when count, direction,
+bank and stepping are known. A fixed source consumes one byte. A VRAM
+transfer alone leaves bit depth and map layout open for review. SPC sample
+candidates use the DSP directory, voice sample numbers and BRR end flags.
+Stored and decoded lengths can differ. Gaps in discovery can leave valid
+data unrecognized. Check `catalog_limited` for the 16,384-asset limit.
+
+### Optional capture
+
+Supply `snes-analyze input.sfc --capture evidence.json` or pass the imported
+`capture_id` to MCP `snes_analyze`. A trace and capture can be selected
+together. Each combination has its own view ID and review history. An
+unselected capture has no effect. The following synthetic example assumes
+the source bytes at offset 32 agree with the supplied hexadecimal bytes.
+
+```json
+{
+  "version": 1,
+  "binary_id": "<original imported input ID>",
+  "events": [
+    {"processor":"65c816","pc":32768,"access":"transfer","offset":32,
+     "length":4,"space":"cgram","target":0,"bytes":"00001f00"}
+  ]
+}
+```
+
+Numbers are decimal. Each event describes a contiguous range of stored
+bytes at payload `offset` and a byte offset `target` in `rom`, `wram`, `vram`,
+`cgram`, `oam` or `aram`. CPU `pc` is optional. The processor must be present
+in the input. Use `read`, `write`, `transfer` or `snapshot`. The last requires
+`bytes`. Any supplied bytes must match the source exactly. Only report
+mappings established by the capture. Split noncontiguous transfers into
+separate records. The limit is 8 MiB and 16,384 events.
+
+### Review formats and dependencies
+
+An `asset` decision describes stored bytes independently of the assembly
+classification. The length is in bytes, starting at the supplied hex
+address. The resulting key starts with `cpu-`, `sa1-` or `gsu-` according
+to the selected view. Use keys from the listing for dependencies.
+
+```sh
+zword snes-refine "$view" --edits '[
+  {"kind":"asset","key":"colors","address":"8120","length":32,"format":"palette"},
+  {"kind":"asset","key":"tiles","address":"8200","length":512,"format":"tiles4",
+   "params":{"palette":"cpu-colors","width":8}},
+  {"kind":"asset","key":"map","address":"8400","length":32,"format":"tilemap",
+   "params":{"tiles":"cpu-tiles","palette":"cpu-colors","width":4}}
+]'
+```
+
+To dismiss a match, add `{"kind":"reject","key":"dismiss","asset":"<asset key>"}`
+as an edit. Remove the decision with `{"kind":"remove","key":"dismiss"}`.
+A reviewed definition survives a candidate rejection. Use the existing
+`data` or `table` decisions separately to reserve bytes for WLA-DX.
+
+| Format | Interpretation and output |
+|---|---|
+| `raw` | Stored bytes. Use this for unfamiliar encodings and scripts. |
+| `tiles2`, `tiles4`, `tiles8`, `mode7` | Planar or packed 8×8 tiles, PNG. Optional `width` in tiles and `palette` key. Uncolored tiles use grayscale. |
+| `palette` | Little-endian BGR555 entries, swatch PNG and RGBA JSON. |
+| `tilemap`, `level` | Row-major map words or byte grid. Set `width` in cells, optional `height`. JSON includes flips and priority for map words. Set `tiles` for PNG and optionally `palette`. |
+| `oam` | Complete 544-byte OAM image. JSON components and optional base-tile sheet in object order with a 4 bpp `tiles` key. |
+| `brr`, `directory` | BRR blocks to mono WAV with optional byte `loop_offset` and preview `rate` (default 32000 Hz), or pairs of ARAM start and loop pointers to JSON. |
+| `text` | Printable UTF-8 with optional trailing NUL to TXT. |
+| `table`, `pointers`, `script` | Little-endian rows to JSON and CSV. Set `width` in bytes (1–4 for numbers, 2 or 3 for addresses). Optional `bank` for short addresses. Script listings cover pointer directories only. |
+
+For a known compressed range set `params.compression` to `lc_lz2` or
+`byte_rle` (first byte is the escape tag, tag and zero terminate).
+Decoding is bounded to 4 MiB. The manifest records consumed bytes and
+decoded size. Image previews are bounded to 4096 per side and 4,194,304
+pixels. Invalid formats and unavailable dependencies preserve the source
+range and report a diagnostic.
+
+### Export and MCP
+
+Choose a new directory each time. Open `index.html` locally to search by
+key, address or routine, compare palettes, zoom images and play samples.
+`manifest.json` lists files, parameters and the first 32 references per
+asset. `coverage.json` describes the whole input. Bulk exports omit
+candidates and conflicts unless `--include-candidates` is set. Selecting a
+key includes confirmed dependencies. Code and header overlaps get raw bytes
+only. The export limit is 8,192 assets and 256 MiB. Keep inputs, captures
+and generated files private.
+
+MCP `snes_data`, `snes_assets` and `snes_asset` use the same fields and
+pagination. `snes_extract` takes `binary_id`, `key`, optional `revision`
+and optional `max_bytes`. It saves one asset and available previews as child
+snapshots in the store, with origin IDs for `read_child_origin`. The total
+is bounded to 32 MiB or the server limit, whichever is smaller.
+
 
 ## Inspect a sound snapshot
 

@@ -479,9 +479,10 @@ impl Index {
     ) -> Result<Value> {
         if direction == "references"
             && let Subject::Name(k) = subject
-            && (self.cart.review.assets.contains_key(k) || k.contains('_') && self.has_asset(k))
+            && (self.cart.review.assets.contains_key(k) || k.contains('_'))
+            && let Some(result) = self.asset_refs(k, offset, limit)?
         {
-            return self.asset(k, offset, limit);
+            return Ok(result);
         }
         if direction == "references" && !self.gsu {
             let reg = match subject {
