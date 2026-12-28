@@ -23,7 +23,36 @@ mod effects;
 mod render;
 mod special;
 
-const VERSION: u8 = 5;
+const VERSION: u8 = 6;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EntryMode {
+    Emulation,
+    M8x8,
+    M8x16,
+    M16x8,
+    M16x16,
+}
+
+impl std::str::FromStr for EntryMode {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        serde_json::from_value(serde_json::json!(s))
+            .context("expected emulation, m8x8, m8x16, m16x8 or m16x16")
+    }
+}
+impl EntryMode {
+    fn state(self) -> cpu::State {
+        match self {
+            Self::Emulation => cpu::State::emulation(),
+            Self::M8x8 => cpu::State::observed(false, 48),
+            Self::M8x16 => cpu::State::observed(false, 32),
+            Self::M16x8 => cpu::State::observed(false, 16),
+            Self::M16x16 => cpu::State::observed(false, 0),
+        }
+    }
+}
 const MAX_INSNS: usize = 4096;
 
 #[derive(Clone, Copy, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -47,6 +76,8 @@ impl std::str::FromStr for Style {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Snapshot {
     profile: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mode: Option<EntryMode>,
     revision: u64,
     style: Style,
     sites: BTreeMap<u64, Site>,
@@ -228,6 +259,18 @@ impl Index {
                 }
             };
             for e in outgoing.remove(&p).unwrap_or_default() {
+                if e.kind == "dsp_write" {
+                    let name = match e.target {
+                        0x5d => "DIR".into(),
+                        n if n & 15 == 4 => format!("SRCN{}", n >> 4),
+                        n => format!("0x{n:02X}"),
+                    };
+                    notes.insert(format!("DSP {name}"));
+                    continue;
+                }
+                if e.evidence == "hdma_table" {
+                    notes.insert(format!("HDMA table 0x{:06X}", e.target));
+                }
                 if e.evidence == "dma_source" {
                     notes.insert(format!("DMA source 0x{:06X}", e.target));
                     if let Some(q) = self.cart.offset(e.target) {
@@ -250,12 +293,17 @@ impl Index {
                     continue;
                 }
                 if e.kind == "hardware" {
-                    if e.evidence == "dma_write" {
+                    if matches!(e.evidence, "dma_write" | "hdma_write") {
                         let name = self
                             .cart
                             .register(e.target)
                             .unwrap_or_else(|| format!("0x{:04X}", e.target));
-                        notes.insert(format!("DMA destination {name}"));
+                        let channel = if e.evidence == "hdma_write" {
+                            "HDMA"
+                        } else {
+                            "DMA"
+                        };
+                        notes.insert(format!("{channel} destination {name}"));
                     } else if (self.cart.spc.is_some()
                         || site
                             .input
@@ -533,6 +581,7 @@ impl Index {
             graph,
             Snapshot {
                 profile: VERSION,
+                mode: None,
                 revision,
                 style,
                 sites,
@@ -541,10 +590,11 @@ impl Index {
     }
 
     pub(crate) fn quick(
-        &self,
+        mut self,
         root: &Path,
         subject: &Subject,
         style: Style,
+        mode: Option<EntryMode>,
     ) -> Result<Option<(Value, QuickDecompilation)>> {
         let Some(start) = (match subject {
             Subject::Address(a) => self.offset(*a).and_then(|i| self.owner(i)),
@@ -555,7 +605,29 @@ impl Index {
         .filter(|&i| self.visible(i)) else {
             return Ok(None);
         };
-        let (graph, snapshot) = self.routine(start, style)?;
+        if let Some(mode) = mode {
+            ensure!(
+                !self.gsu && self.cart.spc.is_none(),
+                "snes_mode requires a 65C816 or SA-1 routine"
+            );
+            let code = crate::snes::discovery::focused(
+                &self.cart,
+                &self.rom,
+                &self.code,
+                start,
+                mode.state(),
+            )?;
+            let mut selected = Index::from_code(&self.id, self.cart, code);
+            selected.rom = self.rom;
+            selected.sa1 = self.sa1;
+            ensure!(
+                selected.owner(start) == Some(start),
+                "entry mode conflicts with the recorded boundaries"
+            );
+            self = selected;
+        }
+        let (graph, mut snapshot) = self.routine(start, style)?;
+        snapshot.mode = mode;
         let entry = graph.entry;
         let saved = store::save_snes_function(root, &self.id, &graph, &snapshot)
             .context("saving SNES routine")?;
@@ -569,6 +641,9 @@ impl Index {
             decomp_store::MAX_DECOMPILATION_PAGE_LINES,
         )?;
         let mut row = self.row(start);
+        if let Some(mode) = mode {
+            row["snes_mode"] = serde_json::json!(mode);
+        }
         row["snes_style"] = serde_json::json!(style);
         row["snes_profile"] = serde_json::json!(VERSION);
         row["revision"] = serde_json::json!(snapshot.revision);

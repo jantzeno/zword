@@ -57,36 +57,7 @@ pub(super) fn apply(
             "trace opcode mismatch on line {}",
             i + 1
         );
-        let state = State::observed(e == 1, mx as u8);
-        let op = cpu::decode(&rom[pos..], state)
-            .map_err(|_| anyhow::anyhow!("truncated trace instruction at {pos:#x}"))?;
-        let end = pos + op.len;
-        ensure!(
-            pos % cart.bank_size() + op.len <= cart.bank_size()
-                && (end <= cart.header().start || pos >= cart.header().end),
-            "trace overlaps a bank boundary or header at {pos:#x}"
-        );
-        let bit = 1 << (mx / 16 + 4 * e);
-        let cell = &mut cells[pos];
-        if cell.observed != 0 {
-            ensure!(
-                cell.size == op.len as u8,
-                "conflicting trace widths at {pos:#x}"
-            );
-            cell.observed |= bit;
-            cell.state.merge(state);
-        } else {
-            ensure!(
-                cells[pos..end].iter().all(|c| c.size == 0),
-                "overlapping trace instructions at {pos:#x}"
-            );
-            cells[pos].state = state;
-            cells[pos].observed = bit;
-            cells[pos].size = op.len as u8;
-            for c in &mut cells[pos + 1..end] {
-                c.size = Cell::OPERAND;
-            }
-        }
+        observe(cart, rom, cells, pos, e, mx)?;
     }
     for &(_, dest) in &edges {
         ensure!(
@@ -95,4 +66,45 @@ pub(super) fn apply(
         );
     }
     Ok(edges)
+}
+
+pub(super) fn observe(
+    cart: &Cartridge,
+    rom: &[u8],
+    cells: &mut [Cell],
+    pos: usize,
+    e: usize,
+    mx: usize,
+) -> Result<()> {
+    let state = State::observed(e == 1, mx as u8);
+    let op = cpu::decode(&rom[pos..], state)
+        .map_err(|_| anyhow::anyhow!("truncated trace instruction at {pos:#x}"))?;
+    let end = pos + op.len;
+    ensure!(
+        pos % cart.bank_size() + op.len <= cart.bank_size()
+            && (end <= cart.header().start || pos >= cart.header().end),
+        "trace overlaps a bank boundary or header at {pos:#x}"
+    );
+    let bit = 1 << (mx / 16 + 4 * e);
+    let cell = &mut cells[pos];
+    if cell.observed != 0 {
+        ensure!(
+            cell.size == op.len as u8,
+            "conflicting trace widths at {pos:#x}"
+        );
+        cell.observed |= bit;
+        cell.state.merge(state);
+    } else {
+        ensure!(
+            cells[pos..end].iter().all(|c| c.size == 0),
+            "overlapping trace instructions at {pos:#x}"
+        );
+        cells[pos].state = state;
+        cells[pos].observed = bit;
+        cells[pos].size = op.len as u8;
+        for c in &mut cells[pos + 1..end] {
+            c.size = Cell::OPERAND;
+        }
+    }
+    Ok(())
 }

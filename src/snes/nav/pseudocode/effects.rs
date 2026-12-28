@@ -432,7 +432,17 @@ pub(super) fn cpu(rec: &InstructionRecord, site: &Site) -> Result<Lifted> {
     let width = |b: Option<bool>| b.map(|n| if n { 8u8 } else { 16u8 });
     let m = width(f.state.m);
     let x = width(f.state.x);
-    let unknown = || Lifted::opaque(rec, "ambiguous register width");
+    let unknown = || {
+        Lifted::opaque(
+            rec,
+            match f.state.e {
+                None => {
+                    "ambiguous register width (native/emulation paths disagree, select an entry mode)"
+                }
+                _ => "ambiguous register width (status or entry width unknown)",
+            },
+        )
+    };
     let (dst, w) = match n {
         "ldx" | "stx" | "cpx" | "inx" | "dex" | "tax" | "tyx" | "tsx" => ("X", x),
         "ldy" | "sty" | "cpy" | "iny" | "dey" | "tay" | "txy" => ("Y", x),

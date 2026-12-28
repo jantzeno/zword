@@ -6362,6 +6362,7 @@ pub struct DecompileOptions {
     /// with [`Session::answer_again`].
     pub tables_first: bool,
     pub snes_style: Option<crate::snes::nav::pseudocode::Style>,
+    pub snes_mode: Option<crate::snes::nav::pseudocode::EntryMode>,
 }
 
 impl Default for DecompileOptions {
@@ -6374,6 +6375,7 @@ impl Default for DecompileOptions {
             assume_entry: false,
             tables_first: false,
             snes_style: None,
+            snes_mode: None,
         }
     }
 }
@@ -6509,6 +6511,7 @@ pub fn attach_decompilations(
             assume_entry,
             tables_first: false,
             snes_style: None,
+            snes_mode: None,
         };
         match decompile(session, subject, options) {
             Ok(value) => {
@@ -6583,6 +6586,7 @@ fn main_from_entry(session: &Session<'_>) -> Option<(u64, u64)> {
         assume_entry: true,
         tables_first: false,
         snes_style: None,
+        snes_mode: None,
     };
     let decompiled = decompile(session, &Subject::Address(entry), options).ok()?;
     let text = decompiled["pseudocode"].as_str()?;
@@ -7055,6 +7059,7 @@ fn decompile_function(
             session.root,
             subject,
             options.snes_style.unwrap_or_default(),
+            options.snes_mode,
         )?
         else {
             return Ok(session.unsupported(
@@ -7065,8 +7070,8 @@ fn decompile_function(
         snes_quick = Some(quick);
     } else {
         ensure!(
-            options.snes_style.is_none(),
-            "snes_style requires a SNES image"
+            options.snes_style.is_none() && options.snes_mode.is_none(),
+            "snes_style and snes_mode require a SNES image"
         );
     }
     let mut declared = match (

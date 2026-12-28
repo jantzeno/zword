@@ -82,6 +82,9 @@ impl Index {
             .context("expected a SNES snapshot or saved analysis")
     }
     pub(super) fn previews(&self, c: &Catalog, a: &Asset) -> (codec::Preview, Option<String>) {
+        if a.length == 0 {
+            return (Default::default(), Some("unknown stored length".into()));
+        }
         if a.conflict {
             return (Default::default(), Some("overlaps code or header".into()));
         }
@@ -129,9 +132,15 @@ impl Index {
         } else {
             c.assets
                 .values()
-                .filter(|a| (!a.conflict && a.evidence != "candidate") || candidates)
+                .filter(|a| {
+                    a.length > 0 && ((!a.conflict && a.evidence != "candidate") || candidates)
+                })
                 .collect()
         };
+        ensure!(
+            selected.iter().all(|a| a.length != 0),
+            "unknown stored length"
+        );
         ensure!(selected.len() <= 8192, "too many exports, select one asset");
         store::create_private_directory(output).context("asset export requires a new directory")?;
         for folder in [
@@ -213,6 +222,7 @@ impl Index {
     pub fn extract_children(&self, root: &Path, key: &str, max_bytes: u64) -> Result<Value> {
         let c = self.catalog();
         let a = c.assets.get(key).context("unknown asset key")?;
+        ensure!(a.length > 0, "unknown stored length");
         let (p, reason) = self.previews(&c, a);
         let mut children = vec![];
         let raw = &self.rom[a.offset..a.end()];

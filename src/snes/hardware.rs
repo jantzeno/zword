@@ -43,6 +43,7 @@ pub(crate) fn name(pc: u32) -> Option<String> {
         0x2230..=0x2239 => [
             "DCNT", "CDMA", "SDA_L", "SDA_M", "SDA_H", "DDA_L", "DDA_M", "DDA_H", "DTC_L", "DTC_H",
         ][(a & 15) as usize],
+        0x223f => "BBF",
         0x2250..=0x2254 => ["MCNT", "MA_L", "MA_H", "MB_L", "MB_H"][(a & 15) as usize],
         0x2258..=0x225b => ["VBD", "VDA_L", "VDA_M", "VDA_H"][(a - 0x2258) as usize],
         0x2306..=0x230b => ["MR0", "MR1", "MR2", "MR3", "MR4", "OF"][(a - 0x2306) as usize],
@@ -88,6 +89,14 @@ pub(super) struct Transfer {
     pub reverse: bool,
     pub count: Option<usize>,
     pub sa1: bool,
+    pub hdma: bool,
+    pub indirect: bool,
+    pub indirect_bank: Option<u8>,
+    pub destination: Option<usize>,
+    pub format: Option<&'static str>,
+    pub copied_from: Option<usize>,
+    pub ports: [u8; 4],
+    pub unit: u8,
 }
 pub(super) fn track(
     sa1: bool,
@@ -153,13 +162,24 @@ pub(super) fn track(
                 f.mmc.get_or_insert([Some(0), Some(1), Some(2), Some(3)])[(reg & 3) as usize] =
                     byte;
             }
-            0x2200..=0x2208 | 0x4300..=0x437f => {
+            0x2101..=0x2103
+            | 0x2105
+            | 0x2107..=0x210c
+            | 0x2115..=0x2117
+            | 0x2121
+            | 0x2200..=0x2208
+            | 0x2224..=0x2225
+            | 0x2230..=0x2239
+            | 0x223f
+            | 0x2258..=0x225b
+            | 0x4300..=0x437f => {
                 if let Some(b) = byte {
                     f.io.insert(reg, b);
                 } else {
                     f.io.remove(&reg);
                 }
             }
+            0x2118 | 0x2119 | 0x2122 | 0x2104 => invalidate_port(f, reg),
             0x420b | 0x420c => {
                 for ch in 0..8 {
                     if byte.is_some_and(|bits| bits & (1 << ch) == 0) {
@@ -167,7 +187,6 @@ pub(super) fn track(
                     }
                     let base = 0x4300 + 16 * ch;
                     if byte.is_some()
-                        && reg == 0x420b
                         && let Some((src, dst)) = dma(f, base)
                     {
                         let control = f.io[&base];
@@ -179,12 +198,26 @@ pub(super) fn track(
                                     n => usize::from(n),
                                 });
                         let reverse = control & 128 != 0;
+                        let hdma = reg == 0x420c;
+                        let (ports, unit) = pattern(control & 7);
+                        let (destination, format) = destination(f, dst, control & 7);
+                        let copied_from = count
+                            .filter(|&n| n > 0 && control & 0x18 == 0)
+                            .and_then(|n| f.copied(src, n));
                         transfers.insert(Transfer {
+                            hdma,
+                            indirect: hdma && control & 64 != 0,
+                            indirect_bank: f.io.get(&(base + 7)).copied(),
+                            destination,
+                            format,
+                            copied_from,
+                            ports,
+                            unit,
                             pc,
                             source: src,
                             port: dst,
                             mode: control & 7,
-                            count,
+                            count: if hdma { None } else { count },
                             reverse,
                             sa1: f.sa1,
                             channel: ch as u8,
@@ -201,14 +234,21 @@ pub(super) fn track(
                                 source: pc,
                                 target: src,
                                 kind: "data",
-                                evidence: "dma_source",
+                                evidence: if hdma { "hdma_table" } else { "dma_source" },
                             });
-                            edges.insert(Edge {
-                                source: pc,
-                                target: dst,
-                                kind: "hardware",
-                                evidence: "dma_write",
-                            });
+                            for (index, off) in ports[..usize::from(unit)].iter().enumerate() {
+                                if !hdma && count.is_some_and(|n| index >= n) {
+                                    break;
+                                }
+                                let port = 0x2100 + u32::from((dst as u8).wrapping_add(*off));
+                                edges.insert(Edge {
+                                    source: pc,
+                                    target: port,
+                                    kind: "hardware",
+                                    evidence: if hdma { "hdma_write" } else { "dma_write" },
+                                });
+                                invalidate_port(f, port as u16);
+                            }
                         } else {
                             edges.insert(Edge {
                                 source: pc,
@@ -217,6 +257,9 @@ pub(super) fn track(
                                 evidence: "dma_read",
                             });
                         }
+                    }
+                    if byte.is_none() || dma(f, base).is_none() {
+                        f.io.retain(|r, _| *r >= 0x2200);
                     }
                     f.io.retain(|r, _| *r & 0xfff0 != base);
                 }
@@ -234,4 +277,183 @@ fn dma(f: &Facts, base: u16) -> Option<(u32, u32)> {
         u32::from_le_bytes([reg(2)?, reg(3)?, reg(4)?, 0]),
         0x2100 + u32::from(reg(1)?),
     ))
+}
+
+// B-bus register offsets in one transfer unit. Unused positions are zero.
+fn pattern(mode: u8) -> ([u8; 4], u8) {
+    match mode {
+        0 => ([0; 4], 1),
+        1 => ([0, 1, 0, 0], 2),
+        2 | 6 => ([0; 4], 2),
+        3 | 7 => ([0, 0, 1, 1], 4),
+        4 => ([0, 1, 2, 3], 4),
+        _ => ([0, 1, 0, 1], 4),
+    }
+}
+fn invalidate_port(f: &mut Facts, port: u16) {
+    match port {
+        0x2118 | 0x2119 => {
+            f.io.remove(&0x2116);
+            f.io.remove(&0x2117);
+        }
+        0x2122 => {
+            f.io.remove(&0x2121);
+        }
+        0x2104 => {
+            f.io.remove(&0x2102);
+            f.io.remove(&0x2103);
+        }
+        _ => {
+            f.io.remove(&port);
+        }
+    }
+}
+
+fn destination(f: &Facts, port: u32, mode: u8) -> (Option<usize>, Option<&'static str>) {
+    let get = |r| f.io.get(&r).copied();
+    if port == 0x2122 {
+        return (get(0x2121).map(|a| 2 * usize::from(a)), None);
+    }
+    if port == 0x2104 {
+        return (
+            get(0x2102)
+                .zip(get(0x2103))
+                .map(|(a, b)| 2 * usize::from(u16::from_le_bytes([a, b & 1]))),
+            None,
+        );
+    }
+    let (Some(v), Some(lo), Some(hi)) = (get(0x2115), get(0x2116), get(0x2117)) else {
+        return (None, None);
+    };
+    if !matches!(port, 0x2118 | 0x2119) {
+        return (None, None);
+    }
+    let a = usize::from(u16::from_le_bytes([lo, hi]));
+    let addr = match v >> 2 & 3 {
+        0 => a,
+        n => {
+            let bits = 7 + n;
+            let mask = (1 << bits) - 1;
+            (a & !mask) | ((a << 3) & mask) | ((a >> (bits - 3)) & 7)
+        }
+    };
+    let start = ((addr * 2) & 65535) + (port as usize & 1);
+    let mut kinds = BTreeSet::new();
+    if port == 0x2118 && matches!(mode, 1 | 5) && v & 0x8f == 0x80 {
+        if let Some(m) = get(0x2105) {
+            let depth = [
+                [2, 2, 2, 2],
+                [4, 4, 2, 0],
+                [4, 4, 0, 0],
+                [8, 4, 0, 0],
+                [8, 2, 0, 0],
+                [4, 2, 0, 0],
+                [4, 0, 0, 0],
+                [0; 4],
+            ];
+            for (i, &bits) in depth[usize::from(m & 7)].iter().enumerate() {
+                if bits == 0 {
+                    continue;
+                }
+                if get(0x2107 + i as u16).is_some_and(|b| usize::from(b & 0x7c) * 512 == start) {
+                    kinds.insert("tilemap");
+                }
+                if get(0x210b + i as u16 / 2)
+                    .is_some_and(|b| usize::from((b >> (4 * (i % 2))) & 7) * 8192 == start)
+                {
+                    kinds.insert(match bits {
+                        2 => "tiles2",
+                        4 => "tiles4",
+                        _ => "tiles8",
+                    });
+                }
+            }
+        }
+        if get(0x2101).is_some_and(|b| usize::from(b & 3) * 16384 == start) {
+            kinds.insert("tiles4");
+        }
+    }
+    (
+        Some(start),
+        if kinds.len() == 1 {
+            kinds.pop_first()
+        } else {
+            None
+        },
+    )
+}
+
+// The SA-1 DMA counter bounds a normal ROM read. Character conversion
+// consumes pixels from BW-RAM or CPU registers, never a linear ROM span.
+pub(super) fn sa1_access(
+    cart: &super::Cartridge,
+    f: &mut Facts,
+    site: u32,
+    op: Op,
+    s: State,
+) -> Option<super::discovery::Range> {
+    let addr = f.address(op)?;
+    if addr & 0x400000 != 0 {
+        return None;
+    }
+    let reg = addr as u16;
+    let byte = match op.name {
+        "stx" | "sty" | "ldx" | "ldy" => s.x?,
+        _ => s.m?,
+    };
+    let covers = |a| reg == a || !byte && reg.wrapping_add(1) == a;
+    let get = |base| f.io.get(&base).copied();
+    let long = |base: u16| {
+        Some(u32::from_le_bytes([
+            get(base)?,
+            get(base + 1)?,
+            get(base + 2)?,
+            0,
+        ]))
+    };
+    let (source, length, target, kind) = if matches!(op.name, "sta" | "stx" | "sty" | "stz") {
+        let ctrl = get(0x2230)?;
+        if ctrl & 0xa3 != 0x80 {
+            return None;
+        }
+        let bw = ctrl & 4 != 0;
+        if !covers(if bw { 0x2237 } else { 0x2236 }) {
+            return None;
+        }
+        let n = usize::from(u16::from_le_bytes([get(0x2238)?, get(0x2239)?]));
+        let dest = if bw {
+            long(0x2235)?
+        } else {
+            u32::from(u16::from_le_bytes([get(0x2235)?, get(0x2236)?])) & 2047
+        };
+        (
+            long(0x2232)?,
+            n,
+            Some(dest),
+            if bw { "sa1_bwram" } else { "sa1_iram" },
+        )
+    } else if f.sa1 && (covers(0x230c) || covers(0x230d)) {
+        let base = long(0x2259)?;
+        if covers(0x230d) && get(0x2258).is_none_or(|v| v & 128 != 0) {
+            f.io.remove(&0x2259);
+        }
+        (
+            base + u32::from(reg == 0x230d),
+            if byte || reg == 0x230d { 1 } else { 2 },
+            None,
+            "sa1_bitstream",
+        )
+    } else {
+        return None;
+    };
+    let offset = super::discovery::mapped(cart, f, source, length)?;
+    Some(super::discovery::Range {
+        site,
+        offset,
+        length,
+        width: 1,
+        kind,
+        target,
+        sa1: f.sa1,
+    })
 }

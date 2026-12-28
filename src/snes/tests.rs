@@ -277,6 +277,11 @@ fn superfx_launch_mapping_and_conflicting_prefixes() {
     assert_eq!(d.cells[36].size, 0);
     assert_eq!(d.cells[37].size, 0);
     assert_eq!(d.cells[36].issue, Some("ambiguous_gsu_prefix"));
+    // IWT R0, #$8028 / TO R15 / ALT2 / ADD #4 / NOP (delay slot).
+    bytes[32..39].copy_from_slice(&[0xf0, 0x28, 0x80, 0x1f, 0x3e, 0x54, 1]);
+    bytes[44] = 0;
+    let d = super::discovery::discover(&cart, &bytes, None).unwrap();
+    assert!(d.cells[38].gsu.is_some() && d.cells[44].gsu.is_some());
 }
 
 #[test]
@@ -407,4 +412,166 @@ fn snes_dma_records_direction_step_and_full_count() {
             !t.reverse
         );
     }
+}
+
+#[test]
+fn snes_mirrored_bytes_form_one_pointer_until_overwritten() {
+    let mut code = vec![
+        0xa9, 0x18, 0x8f, 8, 0, 0x7e, 0xa9, 0x80, 0x8f, 9, 0, 0x80, 0xea, 0xea, 0xea, 0x6c, 8, 0,
+    ];
+    code.resize(24, 0);
+    code.push(0x60);
+    assert!(walk(&code).cells[24].is_start());
+    code[12..15].copy_from_slice(&[0x9c, 9, 0]);
+    assert!(!walk(&code).cells[24].is_start());
+}
+
+#[test]
+fn snes_concrete_status_pull_and_block_move() {
+    let code = [
+        0x18, 0xfb, 0xc2, 0x30, 0xa9, 0x20, 0, 0x48, 0x28, 0xa9, 0x77, 0x60,
+    ];
+    let d = walk(&code);
+    assert_eq!(d.cells[9].size, 2);
+    assert_eq!(d.inputs[&9].state.x, Some(false));
+    for (op, delta) in [(0x54, 0), (0x44, 1)] {
+        let mut b = vec![
+            0x18,
+            0xfb,
+            0xc2,
+            0x30,
+            0xa9,
+            1,
+            0,
+            0xa2,
+            32 + delta,
+            0x80,
+            0xa0,
+            8 + delta,
+            0,
+            op,
+            0x7e,
+            0,
+            0xaf,
+            8,
+            0,
+            0x7e,
+            0x85,
+            0x10,
+            0x6c,
+            0x10,
+            0,
+        ];
+        b.resize(32, 0);
+        b.extend([34, 0x80, 0x60]);
+        let d = walk(&b);
+        assert!(d.cells[34].is_start());
+        let r = d.ranges.first().unwrap();
+        assert_eq!((r.offset, r.length, r.target), (32, 2, Some(0x7e0008)));
+        b[16..19].copy_from_slice(&[0x6c, 8, 0]);
+        assert!(walk(&b).cells[34].is_start());
+        b[16..22].copy_from_slice(&[0x9c, 8, 0, 0x6c, 8, 0]);
+        assert!(!walk(&b).cells[34].is_start());
+    }
+}
+
+#[test]
+fn snes_indexed_tables_and_counted_loop_require_bounds() {
+    let mut b = [0x29, 7, 0xaa, 0xbd, 0x40, 0x80, 0x60];
+    assert!(
+        walk(&b)
+            .ranges
+            .iter()
+            .any(|r| r.offset == 64 && r.length == 8)
+    );
+    b[1] = 6;
+    assert!(walk(&b).ranges.is_empty());
+    let mut b = [
+        0xa2, 0, 0xbf, 0x40, 0x80, 0, 0x9f, 0, 0, 0x7e, 0xe8, 0xe0, 16, 0xd0, 0xf3, 0x60,
+    ];
+    let d = walk(&b);
+    assert!(
+        d.ranges
+            .iter()
+            .any(|r| r.offset == 64 && r.length == 16 && r.target == Some(0x7e0000))
+    );
+    b[14] = 0;
+    assert!(walk(&b).ranges.is_empty());
+}
+
+#[test]
+fn snes_ppu_destination_and_mode_patterns() {
+    for (mode, unit) in [
+        (0, 1),
+        (1, 2),
+        (2, 2),
+        (3, 4),
+        (4, 4),
+        (5, 4),
+        (6, 2),
+        (7, 4),
+    ] {
+        let mut b = vec![];
+        for (reg, value) in [
+            (0x2105u16, 1),
+            (0x210b, 2),
+            (0x2115, 128),
+            (0x2116, 0),
+            (0x2117, 32),
+            (0x4300, mode),
+            (0x4301, 24),
+            (0x4302, 0),
+            (0x4303, 0x81),
+            (0x4304, 0),
+            (0x4305, 32),
+            (0x4306, 0),
+            (0x420b, 1),
+        ] {
+            b.extend([0xa9, value, 0x8d, reg as u8, (reg >> 8) as u8]);
+        }
+        b.push(0x60);
+        let d = walk(&b);
+        let t = d.transfers.first().unwrap();
+        assert_eq!(t.unit, unit);
+        assert_eq!(t.destination, Some(0x4000));
+        assert_eq!(t.format, matches!(mode, 1 | 5).then_some("tiles4"));
+    }
+}
+
+#[test]
+fn snes_sa1_dma_count_and_source_must_be_known() {
+    let mut bytes = rom(1);
+    bytes[0x7fd5] = 0x23;
+    bytes[0x7fd6] = 0x34;
+    let mut b = vec![];
+    for (low, value) in [
+        (0x30, 128),
+        (0x32, 0),
+        (0x33, 0x81),
+        (0x34, 0),
+        (0x38, 32),
+        (0x39, 0),
+        (0x35, 0),
+        (0x36, 0),
+    ] {
+        b.extend([0xa9, value, 0x8d, low, 0x22]);
+    }
+    b.push(0x60);
+    bytes[..b.len()].copy_from_slice(&b);
+    let cart = probe(&mut Cursor::new(&bytes), BANK as u64)
+        .unwrap()
+        .unwrap();
+    let code = super::discovery::discover(&cart, &bytes, None).unwrap();
+    assert!(
+        code.ranges
+            .iter()
+            .any(|r| r.kind == "sa1_iram" && r.offset == 256 && r.length == 32)
+    );
+    bytes[1] = 0xb0;
+    assert!(
+        super::discovery::discover(&cart, &bytes, None)
+            .unwrap()
+            .ranges
+            .is_empty()
+    );
 }

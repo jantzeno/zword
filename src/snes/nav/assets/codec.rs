@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::borrow::Cow;
 
 const MAX: usize = 4 * 1024 * 1024;
-fn decompress(src: &[u8], format: &str) -> Result<(Vec<u8>, usize)> {
+pub(super) fn decompress(src: &[u8], format: &str) -> Result<(Vec<u8>, usize)> {
     let mut i = 0;
     let mut take = || -> Result<u8> {
         let x = *src.get(i).context("truncated stream")?;

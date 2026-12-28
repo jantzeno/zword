@@ -2099,6 +2099,9 @@ enum Command {
         /// SNES rendering style. Select structured or instruction.
         #[arg(long)]
         snes_style: Option<zword::snes::nav::pseudocode::Style>,
+        /// Select a 65C816 or SA-1 routine entry mode for this request only.
+        #[arg(long)]
+        snes_mode: Option<zword::snes::nav::pseudocode::EntryMode>,
         #[command(flatten)]
         target: OneCallTarget,
         #[command(flatten)]
@@ -5048,6 +5051,7 @@ fn run(command: Command) -> Result<()> {
         Command::FunctionCoverage { target } => target.run(onecall::function_coverage)?,
         Command::Decompile {
             snes_style,
+            snes_mode,
             mut target,
             detail,
             function,
@@ -5097,6 +5101,7 @@ fn run(command: Command) -> Result<()> {
                 // start needs no function index. When a read-time layer
                 // builds one, the call answers again with it (run_with).
                 snes_style,
+                snes_mode,
                 tables_first: detail.detail()? == onecall::Detail::Brief,
             };
             target.annotated_bytes = Some(max_bytes);

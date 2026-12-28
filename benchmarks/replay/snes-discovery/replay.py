@@ -17,7 +17,7 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def reference(root, rom, trace, size):
+def reference(root, rom, trace, size, capture=None):
     """Reuse the external project's read-only listing and three trace readers."""
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(root / 'tools/scripts'))
@@ -31,6 +31,8 @@ def reference(root, rom, trace, size):
             if not is_data_directive(body):
                 expected[pos] = length
     states = set()
+    registers = set()
+    writes = set()
     edges = set()
     store = Store(root / 'corpus')
     for run in store.runs():
@@ -40,12 +42,35 @@ def reference(root, rom, trace, size):
                 'capture belongs to a different ROM')
         if 'resource-observations.tsv' in run['artifacts']:
             for row in iter_observations(store.read(run, 'resource-observations.tsv')):
+                if capture is not None and row['kind'] == 'instruction':
+                    v = row['value']
+                    if rom_offset(v['pc']) is not None:
+                        registers.add((v['pc'], bytes.fromhex(v['bytes'])[0], bool(v['e']),
+                                       v['m'] * 32 + v['x'] * 16, v['d'], v['dbr']))
+                if capture is not None and row['kind'] == 'ppu-commit':
+                    v = row['value']
+                    src = v['dma_source']
+                    p = rom_offset(src) if src >= 0 else None
+                    if p is not None and v['space'] == 'vram':
+                        require(p < len(rom) and rom[p] == v['value'], 'video transfer mismatch')
+                        writes.add((v['commit_trigger_pc'], p, v['address']))
                 if row['kind'] != 'successor':
                     continue
                 src, dst = (row['value'][k] for k in ('source', 'target'))
                 a, b = rom_offset(src['pc']), rom_offset(dst['pc'])
                 if a is not None and b is not None and rom[a] in (0x6c, 0x7c, 0xdc, 0xfc, 0x60, 0x6b):
                     edges.add((a, rom[a], src['m']*32 + src['x']*16, src['e'], b))
+        if capture is not None and 'decompress.tsv' in run['artifacts']:
+            log = store.read(run, 'decompress.tsv')
+            require(len(log) <= 8 * 1024 * 1024, 'oversized stream log')
+            for row in csv.DictReader(log.decode().splitlines(), delimiter='\t'):
+                if not row.get('start_cycle') or not row.get('rom_offset'):
+                    continue
+                event = dict(pc=int(row['pc'].replace(':', ''), 16),
+                             offset=int(row['rom_offset'], 16),
+                             output_wram=int(row['output_wram'], 16))
+                if event not in capture['streams']:
+                    capture['streams'].append(event)
         for pos, op, mx, e, raw in instruction_states(store, run):
             if pos is None:
                 continue
@@ -62,6 +87,16 @@ def reference(root, rom, trace, size):
         for row in sorted(edges):
             if row[:4] in states and row[4] in starts:
                 f.write('%06X\t%02X\t%02X\t%d\t%06X\n' % row)
+    if capture is not None:
+        # Captures establish individual byte mappings, not DMA lengths. Order
+        # in these compact logs has no execution semantics.
+        for pc, opcode, e, mx, dp, db in sorted(registers):
+            capture['states'].append(dict(pc=pc, opcode=opcode, emulation=e, status=mx,
+                                          status_mask=48, dp=dp, db=db))
+        for pc, offset, target in sorted(writes):
+            capture['events'].append(dict(processor='65c816', pc=pc if pc >= 0 else None,
+                                          access='transfer', space='vram', target=target, offset=offset,
+                                          length=1, bytes=rom[offset:offset+1].hex()))
     return expected, states
 
 
@@ -192,10 +227,10 @@ def audit_assets(project, assets, payload, metrics):
             metrics['snapshot_range_matches'] += any(payload[p:p+n] in image for image in proof)
         metrics['reference_checked'] += 1
         metrics['reference_data_ranges'] += all(mapped[p:p+n])
-        metrics['reference_exact_extents'] += (p, n) in known
+    metrics['reference_exact_extents'] += len(known.intersection((a['offset'], a['length']) for a in assets))
 
 
-def replay(cli, root, tmp, ref, save_trace, snapshots, pseudocode, assets):
+def replay(cli, root, tmp, ref, save_trace, snapshots, pseudocode, assets, save_capture=None):
     def run(*args):
         out = subprocess.run([cli, *args], cwd=tmp, capture_output=True, text=True)
         require(out.returncode == 0, f'{args[0]} failed')
@@ -334,7 +369,11 @@ def replay(cli, root, tmp, ref, save_trace, snapshots, pseudocode, assets):
         if not ref or path.resolve() != selected:
             continue
         trace = tmp / 'states.tsv'
-        expected, states = reference(project, rom, trace, len(rom) // summary['banks'])
+        capture = None
+        if save_capture or assets:
+            capture = dict(version=2, binary_id=run('snes-analyze', path)['parent_binary_id'],
+                           events=[], states=[], streams=[])
+        expected, states = reference(project, rom, trace, len(rom) // summary['banks'], capture)
         traced, evidence = build(path, rom, prefix, trace)
         if pseudocode or assets:
             saved = run('snes-analyze', path, '--trace', trace)
@@ -349,6 +388,35 @@ def replay(cli, root, tmp, ref, save_trace, snapshots, pseudocode, assets):
             correct = sum(expected.get(pos) == size for pos, size in starts.items())
             print(f'{mode} precision {correct / len(starts):.2%}, recall {correct / len(expected):.2%}')
             require(correct == len(starts), f'{mode} boundaries differ from listing')
+        if capture and any(capture[k] for k in ('events', 'states', 'streams')):
+            source = tmp / 'capture.json'
+            source.write_text(json.dumps(capture, separators=(',', ':')))
+            observed_view = run('snes-analyze', path, '--trace', trace, '--capture', source)
+            require(observed_view['capture_events'] == sum(len(capture[k]) for k in
+                    ('events', 'states', 'streams')), 'missing selected capture events')
+            assisted, _ = build(observed_view['binary_id'], rom, prefix)
+            require(all(expected.get(p) == n for p, n in assisted.items()), 'capture boundaries differ')
+            require(observed <= assisted.keys(), 'capture dropped observed starts')
+            streams = {s['offset'] for s in capture['streams']}
+            if streams:
+                cursor = 0
+                markers = set()
+                while cursor is not None:
+                    page = run('snes-assets', observed_view['binary_id'], '--evidence', 'candidate',
+                               '--offset', str(cursor), '--limit', '256')
+                    markers.update(a['offset'] for a in page['assets'] if a['length'] is None)
+                    cursor = page['next_offset']
+                require(streams == markers, 'missing or unexpected stream starts')
+            print('capture', json.dumps(dict(instructions=len(assisted), states=len(capture['states']),
+                  verified_video_bytes=len({e['offset'] for e in capture['events']}),
+                  stream_starts=len(streams)), sort_keys=True))
+            if save_capture:
+                require(not any(save_capture.resolve().is_relative_to(d) for d in (root, project)),
+                        'save capture outside the input and reference directories')
+                with save_capture.open('xb') as out:
+                    out.write(source.read_bytes())
+        elif save_capture:
+            raise ValueError('no capture events available')
         if save_trace:
             require(not any(save_trace.resolve().is_relative_to(d) for d in (root, project)),
                     'save trace outside the input and reference directories')
@@ -390,6 +458,7 @@ if __name__ == '__main__':
     parser.add_argument('snes_directory', type=Path)
     parser.add_argument('--snapshots', type=Path, help='also replay a local SPC directory')
     parser.add_argument('--reference', type=Path, nargs=2, metavar=('INPUT', 'PROJECT'))
+    parser.add_argument('--save-capture', type=Path, help='keep normalized observations in a new JSON file')
     parser.add_argument('--save-trace', type=Path, help='keep normalized states at a new TSV path')
     parser.add_argument('--pseudocode', type=int, default=0, metavar='N',
                         help='sample up to N eligible routines per view (1..32)')
@@ -397,7 +466,7 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if not 0 <= args.pseudocode <= 32:
         parser.error('pseudocode sample must be between 0 and 32')
-    if args.save_trace and not args.reference:
-        parser.error('--save-trace requires --reference')
+    if (args.save_trace or args.save_capture) and not args.reference:
+        parser.error('--save-trace and --save-capture require --reference')
     with TemporaryDirectory(prefix='zword-snes-') as tmp:
-        replay(args.cli.resolve(), args.snes_directory.resolve(), Path(tmp), args.reference, args.save_trace, args.snapshots, args.pseudocode, args.assets)
+        replay(args.cli.resolve(), args.snes_directory.resolve(), Path(tmp), args.reference, args.save_trace, args.snapshots, args.pseudocode, args.assets, args.save_capture)

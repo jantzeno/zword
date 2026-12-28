@@ -2,14 +2,11 @@
 mod codec;
 mod export;
 use super::{Index, architecture, endpoints};
-use crate::store;
+
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 const LIMIT: usize = 16384;
 
@@ -73,95 +70,23 @@ pub(crate) fn validate_key(k: &str) -> Result<()> {
     );
     Ok(())
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Capture {
-    version: u8,
-    binary_id: String,
-    events: Vec<Event>,
-}
-#[derive(Deserialize, Serialize, Debug)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Event {
-    processor: String,
-    pc: Option<u32>,
-    offset: usize,
-    length: usize,
-    access: String,
-    space: String,
-    target: usize,
-    #[serde(skip_serializing)]
-    bytes: Option<String>,
-}
-pub(super) fn capture(root: &Path, id: &str, rom: &str, index: &Index) -> Result<Vec<Event>> {
-    let path = store::open_snapshot_with_max_bytes(root, id, Some(8 * 1024 * 1024))?;
-    let c: Capture = serde_json::from_reader(std::fs::File::open(path)?)?;
-    ensure!(
-        c.version == 1 && c.binary_id == rom && (1..=LIMIT).contains(&c.events.len()),
-        "invalid SNES capture version, input or event count"
-    );
-    for e in &c.events {
-        let max = match e.space.as_str() {
-            "vram" | "aram" => 65536,
-            "wram" => 131072,
-            "oam" => 544,
-            "cgram" => 512,
-            "rom" => index.cart.rom_bytes,
-            _ => anyhow::bail!("unknown capture space"),
-        };
-        let cpu = match e.processor.as_str() {
-            "superfx" => index.cart.superfx(),
-            "sa1" => index.cart.mapper == "sa1",
-            "65c816" => index.cart.spc.is_none(),
-            "spc700" => index.cart.spc.is_some(),
-            _ => false,
-        };
-        ensure!(
-            cpu && e.pc.is_none_or(|pc| pc
-                <= if index.cart.spc.is_some() {
-                    65535
-                } else {
-                    0xffffff
-                })
-                && matches!(
-                    e.access.as_str(),
-                    "read" | "write" | "transfer" | "snapshot"
-                )
-                && (e.access != "snapshot" || e.bytes.is_some())
-                && e.length > 0
-                && e.length <= max
-                && e.target <= max - e.length
-                && e.length <= index.cart.rom_bytes
-                && e.offset <= index.cart.rom_bytes - e.length,
-            "invalid capture event or range"
-        );
-        if let Some(b) = &e.bytes {
-            ensure!(
-                b.len() == e.length * 2
-                    && b.is_ascii()
-                    && index.rom[e.offset..e.offset + e.length]
-                        .iter()
-                        .enumerate()
-                        .all(|(i, v)| u8::from_str_radix(&b[i * 2..i * 2 + 2], 16) == Ok(*v)),
-                "capture bytes do not match source"
-            );
-        }
-    }
-    Ok(c.events)
-}
-
 #[derive(Debug, Serialize)]
 struct Asset {
     key: String,
     kind: String,
     processor: String,
     offset: usize,
+    #[serde(serialize_with = "stored_length")]
     length: usize,
     address: String,
     evidence: &'static str,
     source: Value,
     params: Params,
     conflict: bool,
+}
+// A captured stream start has an address but owns no bytes until bounded.
+fn stored_length<S: serde::Serializer>(n: &usize, s: S) -> Result<S::Ok, S::Error> {
+    (*n != 0).then_some(*n).serialize(s)
 }
 impl Asset {
     fn end(&self) -> usize {
@@ -231,7 +156,7 @@ impl Index {
     ) -> Result<Option<Value>> {
         let c = self.catalog();
         let range = if let Some(a) = c.assets.get(key) {
-            a.offset..a.end()
+            a.offset..a.end().max(a.offset + 1)
         } else if let Some(hex) = key.strip_prefix("data_").filter(|s| s.len() == 6)
             && let Ok(p) = usize::from_str_radix(hex, 16)
             && p < self.cart.rom_bytes
@@ -275,7 +200,7 @@ impl Index {
                 json!({"space":"wram","target":target}),
             ));
         }
-        for e in &self.events {
+        for e in &cart.capture.events {
             let mut a = Asset::new(
                 self,
                 e.offset,
@@ -313,7 +238,89 @@ impl Index {
                 ));
             }
         }
+        for r in &self.code.ranges {
+            let proc = architecture(cart, false, r.sa1);
+            let table = matches!(r.kind, "table" | "pointers");
+            let mut a = Asset::new(
+                self,
+                r.offset,
+                r.length,
+                if table { r.kind } else { "raw" },
+                "inferred",
+                proc,
+                json!(r),
+            );
+            if table {
+                a.params.width = Some(r.width);
+                if r.kind == "pointers" && r.width == 2 {
+                    a.params.bank = Some((r.site >> 16) as u8);
+                }
+            }
+            c.refs.entry(r.offset).or_default().insert((r.site, r.kind));
+            c.add(a);
+        }
+        let mut scan_budget = 4 * 1024 * 1024;
+        for stream in &cart.capture.streams {
+            let p = stream.offset;
+            if let Some(pc) = stream.pc {
+                c.refs.entry(p).or_default().insert((pc, "decompression"));
+            }
+            let n = stream.length.unwrap_or(0);
+            let mut a = Asset::new(
+                self,
+                p,
+                n,
+                "raw",
+                if n == 0 { "candidate" } else { "observed" },
+                cpu,
+                json!(stream),
+            );
+            a.key.push_str("_stream");
+            c.add(a);
+            if scan_budget == 0 {
+                c.limited = true;
+                continue;
+            }
+            let cap = stream
+                .length
+                .unwrap_or(cart.bank_size() - p % cart.bank_size())
+                .min(rom.len() - p)
+                .min(scan_budget);
+            let safe = cells[p..p + cap]
+                .iter()
+                .enumerate()
+                .take_while(|(i, x)| x.size == 0 && !x.manual && !cart.header().contains(&(p + i)))
+                .count();
+            for format in ["lc_lz2", "byte_rle"] {
+                if let Ok((decoded, consumed)) = codec::decompress(&rom[p..p + safe], format) {
+                    if decoded.len() > scan_budget {
+                        c.limited = true;
+                        continue;
+                    }
+                    scan_budget -= decoded.len();
+                    if stream.decoded_length.is_some_and(|n| n != decoded.len())
+                        || stream.length.is_some_and(|n| n != consumed)
+                    {
+                        continue;
+                    }
+                    let mut a =
+                        Asset::new(self, p, consumed, "raw", "candidate", cpu, json!(stream));
+                    a.key.push_str(&format!("_{format}"));
+                    a.params.compression = Some(format.into());
+                    c.add(a);
+                }
+            }
+            scan_budget = scan_budget.saturating_sub(cap);
+        }
         for t in &self.code.transfers {
+            if t.hdma {
+                if scan_budget == 0 {
+                    c.limited = true;
+                    continue;
+                }
+                self.hdma(t, &mut c, &mut scan_budget);
+                continue;
+            }
             let Some(count) = t.count else { continue };
             if t.reverse {
                 continue;
@@ -330,13 +337,14 @@ impl Index {
             if (start as usize & 65535) + n > 65536 || start >> 16 != t.source >> 16 {
                 continue;
             }
-            let Some(p) = cart.offset(start) else {
+            let Some(p) = t.copied_from.or_else(|| cart.offset(start)) else {
                 continue;
             };
-            if cart.offset(start + n as u32 - 1) != Some(p + n - 1) {
+            if t.copied_from.is_none() && cart.offset(start + n as u32 - 1) != Some(p + n - 1) {
                 continue;
             }
             let proc = architecture(cart, false, t.sa1);
+            c.refs.entry(p).or_default().insert((t.pc, "dma_source"));
             let mut a = Asset::new(self, p, n, "raw", "inferred", proc, json!(t));
             a.key.push_str(&format!("_{:06X}_{}", t.pc, t.channel));
             c.add(a);
@@ -356,15 +364,27 @@ impl Index {
                     c.add(Asset::new(self, p, n, "oam", "inferred", proc, json!(t)));
                 }
             }
-            if t.step == 1 && t.port == 0x2118 && t.mode == 1 {
+            if t.step == 1 && t.port == 0x2118 && matches!(t.mode, 1 | 5) {
                 for (format, size) in [
                     ("tiles2", 16),
                     ("tiles4", 32),
                     ("tiles8", 64),
                     ("tilemap", 2),
                 ] {
-                    if n % size == 0 {
-                        c.add(Asset::new(self, p, n, format, "candidate", proc, json!(t)));
+                    if n % size == 0 && t.format.is_none_or(|kind| kind == format) {
+                        c.add(Asset::new(
+                            self,
+                            p,
+                            n,
+                            format,
+                            if t.format.is_some() {
+                                "inferred"
+                            } else {
+                                "candidate"
+                            },
+                            proc,
+                            json!(t),
+                        ));
                     }
                 }
             }
@@ -470,10 +490,20 @@ impl Index {
         {
             let table = usize::from(dir) << 8;
             let mut count = 0;
+            let mut samples = BTreeMap::new();
             for voice in 0..8 {
-                let Some(&num) = self.rom.get(0x10004 + voice * 16) else {
-                    break;
-                };
+                if let Some(&num) = self.rom.get(0x10004 + voice * 16) {
+                    samples.insert(num, None);
+                }
+            }
+            for e in &self.code.edges {
+                if e.kind == "dsp_write" && e.target & 15 == 4 {
+                    samples
+                        .entry(rom[e.source as usize + 1])
+                        .or_insert(Some(e.source));
+                }
+            }
+            for (num, writer) in samples {
                 let slot = table + usize::from(num) * 4;
                 let Some(pair) = rom.get(slot..slot + 4) else {
                     continue;
@@ -494,15 +524,27 @@ impl Index {
                         p,
                         n,
                         "brr",
-                        "inferred",
+                        if writer.is_some() {
+                            "candidate"
+                        } else {
+                            "inferred"
+                        },
                         cpu,
-                        json!({"directory":slot,"sample":num}),
+                        json!({"directory":slot,"sample":num,"writer":writer}),
                     );
                     if looping {
                         a.params.loop_offset = Some(lp - p);
                     }
                     c.add(a);
-                    count = count.max(usize::from(num) + 1);
+                    if let Some(pc) = writer {
+                        c.refs.entry(p).or_default().insert((pc, "dsp_sample"));
+                        c.refs
+                            .entry(slot)
+                            .or_default()
+                            .insert((pc, "dsp_directory"));
+                    } else {
+                        count = count.max(usize::from(num) + 1);
+                    }
                 }
             }
             if count > 0 {
@@ -518,7 +560,10 @@ impl Index {
             }
         }
         for p in c.refs.keys().copied().take(LIMIT).collect::<Vec<_>>() {
-            if cells[p].size != 0 || cart.header().contains(&p) {
+            if cells[p].size != 0
+                || cart.header().contains(&p)
+                || c.refs[&p].iter().all(|&(_, kind)| kind == "decompression")
+            {
                 continue;
             }
             let rest = &rom[p..rom.len().min(p + 1025)];
@@ -591,7 +636,7 @@ impl Index {
                     f.kind.as_ref().is_none_or(|x| x == &a.kind)
                         && f.processor.as_ref().is_none_or(|x| x == &a.processor)
                         && f.evidence.as_ref().is_none_or(|x| x == a.evidence)
-                        && addr.is_none_or(|p| (a.offset..a.end()).contains(&p))
+                        && addr.is_none_or(|p| (a.offset..a.end().max(a.offset + 1)).contains(&p))
                 })
                 .map(|a| json!(a)),
         )?;
@@ -605,7 +650,7 @@ impl Index {
             "references",
             offset,
             limit,
-            self.references(&c, a.offset..a.end()),
+            self.references(&c, a.offset..a.end().max(a.offset + 1)),
         )?;
         out["asset"] = json!(a);
         let (preview, diagnostic) = self.previews(&c, a);
@@ -621,7 +666,11 @@ impl Index {
         out["related"] = json!(
             c.assets
                 .values()
-                .filter(|x| x.key != key && x.offset < a.end() && x.end() > a.offset)
+                .filter(|x| a.length > 0
+                    && x.length > 0
+                    && x.key != key
+                    && x.offset < a.end()
+                    && x.end() > a.offset)
                 .take(64)
                 .map(|x| &x.key)
                 .collect::<Vec<_>>()
@@ -640,6 +689,9 @@ impl Index {
         let address = self.filter_address(f)?;
         let mut points = BTreeMap::<usize, Vec<(bool, &str)>>::new();
         for a in c.assets.values() {
+            if a.length == 0 {
+                continue;
+            }
             points.entry(a.offset).or_default().push((true, &a.key));
             points.entry(a.end()).or_default().push((false, &a.key));
         }
@@ -758,5 +810,79 @@ impl Index {
             json!((f.offset + ranges.len() < total).then_some(f.offset + ranges.len()));
         out["ranges"] = Value::Array(ranges);
         Ok(out)
+    }
+}
+
+impl Index {
+    // Parse only a programmed channel. An incomplete table supplies no
+    // extent, and the indirect payloads are independent of the table.
+    fn hdma(&self, t: &crate::snes::hardware::Transfer, c: &mut Catalog, budget: &mut usize) {
+        let Some(start) = self.cart.offset(t.source) else {
+            return;
+        };
+        let mut p = start;
+        let mut payloads = vec![];
+        let proc = architecture(&self.cart, false, t.sa1);
+        let end = (start + self.cart.bank_size() - start % self.cart.bank_size())
+            .min(self.cart.rom_bytes);
+        while p < end && p - start < 65536 && *budget > 0 {
+            let b = self.rom[p];
+            p += 1;
+            *budget -= 1;
+            if b == 0 {
+                if p == start + 1
+                    || self.code.cells[start..p]
+                        .iter()
+                        .any(|x| x.size != 0 || x.manual)
+                    || (p > self.cart.header().start && start < self.cart.header().end)
+                {
+                    return;
+                }
+                let mut a = Asset::new(self, start, p - start, "table", "inferred", proc, json!(t));
+                a.key.push_str("_hdma");
+                a.params.width = Some(1);
+                c.add(a);
+                c.refs
+                    .entry(start)
+                    .or_default()
+                    .insert((t.pc, "hdma_table"));
+                for (q, n) in payloads {
+                    c.refs.entry(q).or_default().insert((t.pc, "hdma_payload"));
+                    c.add(Asset::new(self, q, n, "raw", "inferred", proc, json!(t)));
+                }
+                return;
+            }
+            let rows = if b & 128 == 0 {
+                1
+            } else if b == 128 {
+                128
+            } else {
+                usize::from(b & 127)
+            };
+            let n = rows * usize::from(t.unit);
+            if t.indirect {
+                if p + 2 > end {
+                    return;
+                }
+                if !t.reverse
+                    && let Some(bank) = t.indirect_bank
+                {
+                    let addr = (u32::from(bank) << 16)
+                        | u32::from(u16::from_le_bytes([self.rom[p], self.rom[p + 1]]));
+                    if let Some(q) = self.cart.offset(addr)
+                        && (addr as usize & 65535) + n <= 65536
+                        && self.cart.offset(addr + n as u32 - 1) == Some(q + n - 1)
+                    {
+                        payloads.push((q, n));
+                    }
+                }
+                p += 2;
+            } else {
+                if t.reverse {
+                    return;
+                }
+                p += n;
+            }
+        }
     }
 }

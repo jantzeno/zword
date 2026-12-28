@@ -24,7 +24,6 @@ pub mod pseudocode;
 
 pub struct Index {
     rom: Vec<u8>,
-    events: Vec<assets::Event>,
     id: String,
     gsu: bool,
     sa1: bool,
@@ -56,10 +55,13 @@ pub fn analyze_with_capture(
         capture: capture.map(str::to_owned),
     };
     let id = view.owner()?;
-    let mut index = Index::build(rom, path.as_path(), trace_path.as_deref(), None)?;
-    if let Some(c) = capture {
-        index.events = assets::capture(root, c, rom, &index)?;
-    }
+    let mut index = Index::build(
+        rom,
+        path.as_path(),
+        trace_path.as_deref(),
+        None,
+        Some((root, &view)),
+    )?;
     view::publish(root, &view)?;
     if crate::annotations::revision(root, &id)? != 0 {
         index = Index::open(root, &id)?.ok_or_else(|| anyhow::anyhow!("missing SNES analysis"))?;
@@ -88,7 +90,7 @@ pub fn analyze_with_capture(
     answer["trace_id"] = json!(trace);
     if let Some(id) = capture {
         answer["capture_id"] = json!(id);
-        answer["capture_events"] = json!(index.events.len());
+        answer["capture_events"] = json!(index.cart.capture.len());
     }
     Ok(answer)
 }
@@ -160,7 +162,13 @@ impl Index {
             return Ok(None);
         }
         let (rom, trace) = view::inputs(root, path.clone())?;
-        let mut index = Self::build(id, &rom, trace.as_deref(), Some((root, &path, revision)))?;
+        let mut index = Self::build(
+            id,
+            &rom,
+            trace.as_deref(),
+            Some((root, &path, revision)),
+            None,
+        )?;
         ensure!(!gsu || index.cart.superfx(), "expected Super FX cartridge");
         index.gsu = gsu;
         ensure!(
@@ -168,11 +176,7 @@ impl Index {
             "expected SA-1 cartridge"
         );
         index.sa1 = sa1;
-        if let Some(v) = view::read(&path)?
-            && let Some(c) = v.capture
-        {
-            index.events = assets::capture(root, &c, &v.rom, &index)?;
-        }
+
         Ok(Some(index))
     }
 
@@ -181,6 +185,7 @@ impl Index {
         path: &Path,
         trace: Option<&Path>,
         saved: Option<(&Path, &Path, Option<u64>)>,
+        creating: Option<(&Path, &view::View)>,
     ) -> Result<Self> {
         let mut f = File::open(path)?;
         let length = f.metadata()?.len();
@@ -193,7 +198,11 @@ impl Index {
             let rom = &raw[cart.prefix_bytes..];
             super::review::load(root, recipe, revision, &mut cart, rom)?;
         }
-        let code = discovery::discover(&cart, &raw[cart.prefix_bytes..][..cart.rom_bytes], trace)?;
+        let rom = &raw[cart.prefix_bytes..][..cart.rom_bytes];
+        if let Some((root, view)) = creating {
+            super::capture::load(root, view, &mut cart, rom)?;
+        }
+        let code = discovery::discover(&cart, rom, trace)?;
         let mut index = Self::from_code(id, cart, code);
         index.rom = raw.into_iter().skip(index.cart.prefix_bytes).collect();
         Ok(index)
@@ -250,7 +259,6 @@ impl Index {
         }
         Self {
             rom: vec![],
-            events: vec![],
             id: id.to_string(),
             gsu: false,
             sa1: false,

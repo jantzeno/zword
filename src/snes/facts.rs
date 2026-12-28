@@ -36,6 +36,7 @@ enum Saved {
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub(super) struct Facts {
     pub sa1: bool,
+    pub sa1_board: bool,
     pub mmc: Option<[Option<u8>; 4]>,
     pub a: Value,
     b: Option<u8>,
@@ -43,12 +44,18 @@ pub(super) struct Facts {
     pub y: Value,
     pub decimal: Option<bool>,
     pub dp: Option<u16>,
+    sp: Option<u16>,
     pub db: Option<u8>,
     pub pbr: Option<u8>,
     pub r15_low: Option<u8>,
     pub store: Option<(u16, Value)>,
     pub io: std::collections::BTreeMap<u16, u8>,
-    ram: Vec<(u32, u16)>,
+    ram: Vec<(u32, u8)>,
+    // Sparse copy provenance. A move need not materialize the destination.
+    copies: Vec<(u32, usize, usize)>,
+    pub steps: u16,
+    pub turn: u8,
+    pub written: u32,
     high: Option<(u16, u8)>,
     comparison: Option<(&'static str, u16)>,
     stack: Vec<Saved>,
@@ -60,6 +67,30 @@ impl Facts {
         Self {
             sa1,
             ..Default::default()
+        }
+    }
+    pub fn captured(sample: &super::capture::Sample, state: State) -> Self {
+        let val = |v: Option<u16>, byte| {
+            v.map_or(Value::Unknown, |n| {
+                Value::Constant(if byte { n & 255 } else { n })
+            })
+        };
+        Self {
+            dp: sample.dp,
+            db: sample.db,
+            a: val(sample.a, state.m == Some(true)),
+            b: sample.a.map(|a| (a >> 8) as u8),
+            x: val(sample.x, state.x == Some(true)),
+            y: val(sample.y, state.x == Some(true)),
+            decimal: (sample.status_mask.unwrap_or(255) & 8 != 0).then_some(sample.status & 8 != 0),
+            sp: sample.s,
+            ..Self::default()
+        }
+    }
+    pub fn interrupt() -> Self {
+        Self {
+            decimal: Some(false),
+            ..Self::default()
         }
     }
     pub fn reset() -> Self {
@@ -74,6 +105,9 @@ impl Facts {
         if self == other {
             return false;
         }
+        self.steps = self.steps.max(other.steps);
+
+        self.written = self.written.max(other.written);
         let old = self.clone();
         if self.a != other.a {
             self.a = Value::Unknown;
@@ -89,6 +123,9 @@ impl Facts {
         }
         if self.decimal != other.decimal {
             self.decimal = None;
+        }
+        if self.sp != other.sp {
+            self.sp = None;
         }
         if self.dp != other.dp {
             self.dp = None;
@@ -114,6 +151,7 @@ impl Facts {
         }
         self.io.retain(|k, v| other.io.get(k) == Some(v));
         self.ram.retain(|entry| other.ram.contains(entry));
+        self.copies.retain(|entry| other.copies.contains(entry));
         if self.high != other.high {
             self.high = None;
         }
@@ -215,7 +253,32 @@ impl Facts {
     pub fn address(&self, op: Op) -> Option<u32> {
         use Addr::*;
         match op.addr {
+            Stack => Some(u32::from(self.sp?.wrapping_add(op.value as u16))),
             Direct => Some(u32::from(self.dp?.wrapping_add(op.value as u16))),
+            Ind | IndY | IndX | LongInd | LongY => {
+                let slot = self
+                    .dp?
+                    .wrapping_add(op.value as u16)
+                    .wrapping_add(if op.addr == IndX { self.x.number()? } else { 0 });
+                // Page wrapping in emulation can select a different pointer.
+                if slot & 255 >= 254
+                    || (op.addr == IndX && u32::from(self.x.number()?) + op.value > 255)
+                {
+                    return None;
+                }
+                let lo = self.ram_value(slot.into(), false)?;
+                let bank = if matches!(op.addr, LongInd | LongY) {
+                    self.ram_value(u32::from(slot) + 2, true)? as u8
+                } else {
+                    self.db?
+                };
+                let index = if matches!(op.addr, IndY | LongY) {
+                    self.y.number()?
+                } else {
+                    0
+                };
+                Some(((u32::from(bank) << 16) + u32::from(lo) + u32::from(index)) & 0xffffff)
+            }
             Abs | Ax | Ay => {
                 let index = match op.addr {
                     Ax => self.x.number()?,
@@ -231,51 +294,169 @@ impl Facts {
     }
 
     pub fn long_pointer(&self, addr: u16) -> Option<u32> {
+        if let (Some(word), Some(bank)) = (
+            self.pointer(addr),
+            self.ram_value(u32::from(addr) + 2, true),
+        ) {
+            return Some(u32::from(word) | u32::from(bank) << 16);
+        }
         let (p, lo) = self.store?;
         let (q, bank) = self.high?;
         (p == addr && q == p + 2).then_some(u32::from(bank) << 16 | u32::from(lo.number()?))
     }
-    // Carry after a comparison bounds only the unsigned less-than arm.
-    // Only retain a few proven words outside stack and low-RAM mirrors.
-    fn write_ram(&mut self, addr: Option<u32>, word: Option<u16>) {
-        let Some(addr) = addr else {
-            self.ram.clear();
-            return;
-        };
-        if addr & 0x400000 == 0 && matches!(addr as u16, 0x2180 | 0x420b | 0x420c) {
-            self.ram.clear();
-            return;
-        }
-        self.ram.retain(|(key, _)| key.abs_diff(addr) > 1);
-        if let Some(n) = word
-            && (0x7f0000..0x7fffff).contains(&addr)
-        {
-            if self.ram.len() >= 8 {
-                self.ram.remove(0);
+    // Processor-local identities. Overlapping SA-1 windows share backing
+    // bytes only when the selected bank is known.
+    fn ram_key(&self, addr: u32) -> Option<u32> {
+        let bank = addr >> 16;
+        let lo = addr & 65535;
+        if self.sa1_board {
+            if bank & 0x40 == 0 {
+                if (0x3000..0x3800).contains(&lo) || self.sa1 && lo < 0x800 {
+                    return Some(0x1000000 + (lo & 2047));
+                }
+                if (0x6000..0x8000).contains(&lo) {
+                    let reg = self.io.get(&if self.sa1 { 0x2225 } else { 0x2224 })?;
+                    if reg & 0x80 != 0 {
+                        return None;
+                    }
+                    return Some(0x400000 + (u32::from(reg & 31) << 13) + (lo & 8191));
+                }
             }
-            self.ram.push((addr, n));
+            if (0x40..=0x43).contains(&bank) {
+                return Some(addr);
+            }
+            // Bitmap addresses select pixels, never byte-wide values.
+            if self.sa1 && (0x60..=0x6f).contains(&bank) {
+                return None;
+            }
+        }
+        if self.sa1 {
+            return None;
+        }
+        if (0x7e..=0x7f).contains(&bank) {
+            Some(addr)
+        } else if bank & 0x40 == 0 && lo < 8192 {
+            Some(0x7e0000 + lo)
+        } else {
+            None
         }
     }
 
-    pub fn load_word(
-        &self,
-        cart: &super::Cartridge,
-        rom: &[u8],
-        op: Op,
-        state: State,
-    ) -> Option<u16> {
-        if op.name != "lda" || state.m != Some(false) {
+    fn ram_value(&self, addr: u32, byte: bool) -> Option<u16> {
+        let read = |a| {
+            let key = self.ram_key(a)?;
+            self.ram.iter().find_map(|&(p, b)| (p == key).then_some(b))
+        };
+        Some(u16::from_le_bytes([
+            read(addr)?,
+            if byte { 0 } else { read(addr + 1)? },
+        ]))
+    }
+    pub fn pointer(&self, addr: u16) -> Option<u16> {
+        self.ram_value(u32::from(addr), false)
+    }
+    pub fn copied(&self, addr: u32, length: usize) -> Option<usize> {
+        let key = self.ram_key(addr)?;
+        if length == 0 || self.ram_key(addr + length as u32 - 1) != Some(key + length as u32 - 1) {
             return None;
         }
-        let address = self.address(op)?;
-        if let Some((_, v)) = self.ram.iter().find(|(p, _)| *p == address) {
-            return Some(*v);
+        self.copies.iter().find_map(|&(base, p, n)| {
+            let i = key.checked_sub(base)? as usize;
+            (i + length <= n).then_some(p + i)
+        })
+    }
+    pub fn forget_memory(&mut self) {
+        self.ram.clear();
+        self.copies.clear();
+        self.store = None;
+        self.high = None;
+    }
+    fn write_ram(&mut self, addr: Option<u32>, word: Option<u16>, width: Option<bool>) {
+        let Some(addr) = addr else {
+            self.forget_memory();
+            return;
+        };
+        if self.sa1_board
+            && (matches!(addr >> 16, 0x60..=0x6f)
+                || addr & 0x400000 == 0
+                    && matches!(addr as u16, 0x6000..=0x7fff)
+                    && self.ram_key(addr).is_none())
+        {
+            self.forget_memory();
+            return;
         }
-        let pos = cart.offset(cart.project(address, self.mmc))?;
-        if pos % cart.bank_size() + 2 > cart.bank_size() || cart.header().contains(&pos) {
-            return None;
+        if addr & 0x400000 == 0 && matches!(addr as u16, 0x2180 | 0x420b | 0x420c | 0x2230..=0x2239)
+        {
+            self.forget_memory();
+            return;
         }
-        Some(u16::from_le_bytes([rom[pos], rom[pos + 1]]))
+        for i in 0..=u32::from(width != Some(true)) {
+            let Some(key) = self.ram_key(addr + i) else {
+                continue;
+            };
+            self.ram.retain(|&(p, _)| p != key);
+            self.copies
+                .retain(|&(base, _, n)| !(base..base + n as u32).contains(&key));
+            if let Some(n) = word
+                && width.is_some()
+                && self.written < 65536
+            {
+                if self.ram.len() >= 32 {
+                    self.ram.remove(0);
+                }
+                self.ram.push((key, (n >> (8 * i)) as u8));
+                self.written += 1;
+            }
+        }
+    }
+
+    pub fn load(&self, cart: &super::Cartridge, rom: &[u8], op: Op, state: State) -> Option<u16> {
+        let byte = match op.name {
+            "lda" | "cmp" | "adc" | "sbc" | "and" | "eor" | "ora" => state.m?,
+            "ldx" | "ldy" | "cpx" | "cpy" => state.x?,
+            _ => return None,
+        };
+        let addr = self.address(op)?;
+        if let Some(v) = self.ram_value(addr, byte) {
+            return Some(v);
+        }
+        let pos = super::discovery::mapped(cart, self, addr, if byte { 1 } else { 2 })?;
+        Some(u16::from_le_bytes([
+            rom[pos],
+            if byte { 0 } else { rom[pos + 1] },
+        ]))
+    }
+
+    pub fn copy(&mut self, target: u32, pos: usize, n: usize) {
+        let Some(base) = self.ram_key(target) else {
+            self.forget_memory();
+            return;
+        };
+        if n == 0
+            || self.written + n as u32 > 65536
+            || self.ram_key(target + n as u32 - 1) != Some(base + n as u32 - 1)
+        {
+            self.forget_memory();
+            return;
+        }
+        self.written += n as u32;
+        let end = base + n as u32;
+        self.copies
+            .retain(|&(a, _, len)| a >= end || a + len as u32 <= base);
+        self.ram.retain(|&(a, _)| a < base || a >= end);
+        if self.copies.len() < 16 {
+            self.copies.push((base, pos, n));
+        }
+        self.store = None;
+        self.high = None;
+    }
+    pub fn accumulator(&self, state: State) -> Option<u16> {
+        let a = self.a.number()?;
+        if state.m? {
+            Some((a & 255) | (u16::from(self.b?) << 8))
+        } else {
+            Some(a)
+        }
     }
 
     pub fn branch(&self, name: &str) -> (Option<bool>, Option<(&'static str, u8)>) {
@@ -309,8 +490,23 @@ impl Facts {
         }
     }
     pub fn step(&mut self, pc: u32, op: Op, state: State) -> State {
+        self.interpret(pc, op, state, None)
+    }
+
+    // The static walk and bounded evaluation share instruction semantics.
+    // Unknown operands cannot supply concrete register or flag values.
+    pub fn interpret(&mut self, pc: u32, op: Op, state: State, loaded: Option<u16>) -> State {
         use Value::*;
         let mut next = state.after(op);
+        if op.name.starts_with("ph")
+            || op.name.starts_with("pl")
+            || matches!(
+                op.name,
+                "pea" | "pei" | "per" | "jsl" | "jsr" | "tcs" | "txs" | "rts" | "rtl" | "rti"
+            )
+        {
+            self.sp = None;
+        }
         match op.name {
             "sed" => self.decimal = Some(true),
             "cld" => self.decimal = Some(false),
@@ -321,7 +517,7 @@ impl Facts {
         let immediate = if matches!(op.addr, Addr::ImmM | Addr::ImmX) {
             Constant(op.value as u16)
         } else {
-            Unknown
+            loaded.map_or(Unknown, Constant)
         };
         let byte = state.m;
         let index = state.x;
@@ -336,6 +532,17 @@ impl Facts {
                 Some(Saved::Status(saved, decimal)) if saved.e == state.e && state.e.is_some() => {
                     self.decimal = decimal;
                     next = saved
+                }
+                Some(Saved::Data(v, small)) => {
+                    if !small {
+                        self.push(v.number().map_or(Unknown, |w| Constant(w >> 8)), Some(true));
+                    }
+                    if let Some(p) = v.number() {
+                        self.decimal = Some(p & 8 != 0);
+                        next.c = Some(p & 1 != 0);
+                        next.m = if p & 32 != 0 { Some(true) } else { state.e };
+                        next.x = if p & 16 != 0 { Some(true) } else { state.e };
+                    }
                 }
                 _ => self.invalidate(),
             },
@@ -384,10 +591,30 @@ impl Facts {
                     _ => Unknown,
                 };
             }
-            "tax" => self.x = if byte == index { self.a } else { Unknown },
-            "tay" => self.y = if byte == index { self.a } else { Unknown },
-            "txa" => self.a = if byte == index { self.x } else { Unknown },
-            "tya" => self.a = if byte == index { self.y } else { Unknown },
+            "tax" | "tay" => {
+                let v = if byte == index {
+                    self.a
+                } else if index == Some(true) {
+                    self.a.number().map_or(Unknown, |a| Constant(a & 255))
+                } else {
+                    self.accumulator(state).map_or(Unknown, Constant)
+                };
+                if op.name == "tax" {
+                    self.x = v
+                } else {
+                    self.y = v
+                }
+            }
+            "txa" | "tya" => {
+                let v = if op.name == "txa" { self.x } else { self.y };
+                self.a = if byte == index || byte == Some(false) && index.is_some() {
+                    v
+                } else if byte == Some(true) {
+                    v.number().map_or(Unknown, |n| Constant(n & 255))
+                } else {
+                    Unknown
+                };
+            }
             "txy" => self.y = self.x,
             "tyx" => self.x = self.y,
             "tcd" => {
@@ -413,7 +640,47 @@ impl Facts {
                     .map_or(Unknown, |n| Constant(n.swap_bytes()))
             }
 
-            "tdc" | "tsc" | "xba" | "adc" | "sbc" | "ora" | "eor" => self.a = Unknown,
+            "tdc" => {
+                self.a = self
+                    .dp
+                    .zip(byte)
+                    .map_or(Unknown, |(d, _)| Constant(d & mask))
+            }
+            "tsc" | "xba" => self.a = Unknown,
+            "ora" | "eor" => {
+                self.a = self
+                    .a
+                    .number()
+                    .zip(immediate.number())
+                    .map_or(Unknown, |(a, b)| {
+                        Constant((if op.name == "ora" { a | b } else { a ^ b }) & mask)
+                    })
+            }
+            "adc" | "sbc" => {
+                self.a = match (
+                    self.a.number(),
+                    immediate.number(),
+                    state.c,
+                    self.decimal,
+                    byte,
+                ) {
+                    (Some(a), Some(b), Some(carry), Some(false), Some(_)) => {
+                        let b = if op.name == "sbc" { b ^ mask } else { b };
+                        let sum = u32::from(a) + u32::from(b) + u32::from(carry);
+                        next.c = Some(sum > u32::from(mask));
+                        Constant(sum as u16 & mask)
+                    }
+                    _ => Unknown,
+                };
+            }
+            "cmp" | "cpx" | "cpy" => {
+                let v = match op.name {
+                    "cmp" => self.a,
+                    "cpx" => self.x,
+                    _ => self.y,
+                };
+                next.c = v.number().zip(immediate.number()).map(|(v, n)| v >= n);
+            }
             "and" => {
                 self.a = match (self.a, immediate) {
                     (Constant(v), Constant(n)) => Constant(v & n),
@@ -425,6 +692,11 @@ impl Facts {
                 }
             }
             "asl" if op.addr == Addr::Acc => {
+                next.c = self
+                    .a
+                    .number()
+                    .zip(byte)
+                    .map(|(a, _)| a & (mask / 2 + 1) != 0);
                 self.a = match self.a {
                     Constant(n) => Constant((n << 1) & mask),
                     Range { count, stride: 1 } => Range { count, stride: 2 },
@@ -436,7 +708,25 @@ impl Facts {
                     Constant(v.wrapping_add_signed(if op.name == "inc" { 1 } else { -1 }) & mask)
                 })
             }
-            "lsr" | "ror" | "rol" if op.addr == Addr::Acc => self.a = Unknown,
+            "lsr" | "ror" | "rol" if op.addr == Addr::Acc => {
+                self.a = match (self.a.number(), byte) {
+                    (Some(n), Some(_)) => {
+                        let high = mask / 2 + 1;
+                        next.c = Some(if op.name == "rol" {
+                            n & high != 0
+                        } else {
+                            n & 1 != 0
+                        });
+                        match (op.name, state.c) {
+                            ("lsr", _) => Constant(n >> 1),
+                            ("ror", Some(c)) => Constant((n >> 1) | if c { high } else { 0 }),
+                            ("rol", Some(c)) => Constant((n << 1 | u16::from(c)) & mask),
+                            _ => Unknown,
+                        }
+                    }
+                    _ => Unknown,
+                };
+            }
             "sta" | "stx" | "sty" | "stz" => {
                 let (v, width) = match op.name {
                     "sta" => (self.a, byte),
@@ -444,11 +734,12 @@ impl Facts {
                     "sty" => (self.y, index),
                     _ => (Constant(0), byte),
                 };
-                self.write_ram(
-                    self.address(op),
-                    v.number().filter(|_| width == Some(false)),
-                );
-                let address = self.address(op).filter(|&a| a < 0x2000).map(|a| a as u16);
+                self.write_ram(self.address(op), v.number(), width);
+                let address = self
+                    .address(op)
+                    .and_then(|a| self.ram_key(a))
+                    .filter(|&a| (0x7e0000..0x7e2000).contains(&a))
+                    .map(|a| a as u16);
                 match (address, width) {
                     (Some(a @ 0..=0x1ffe), Some(false)) => {
                         self.store = Some((a, v));
@@ -468,27 +759,44 @@ impl Facts {
                 }
             }
             "mvn" | "mvp" => {
-                self.a = Unknown;
-                self.x = Unknown;
-                self.y = Unknown;
+                let count = self.accumulator(state).map(|a| a.wrapping_add(1));
+                for v in [&mut self.x, &mut self.y] {
+                    *v = match (v.number(), count, index) {
+                        (Some(n), Some(c), Some(small)) => Constant(
+                            (if op.name == "mvn" {
+                                n.wrapping_add(c)
+                            } else {
+                                n.wrapping_sub(c)
+                            }) & if small { 255 } else { 65535 },
+                        ),
+                        _ => Unknown,
+                    };
+                }
+                self.a = if byte.is_some() {
+                    Constant(mask)
+                } else {
+                    Unknown
+                };
                 let dest = op.value as u8;
                 self.db = Some(dest);
-                self.ram.clear();
-                self.store = None;
-                self.high = None;
+                self.forget_memory();
                 if dest == 0x7e || dest & 0x7f < 0x40 {
                     self.invalidate();
                 }
             }
             "tsb" | "trb" | "asl" | "lsr" | "ror" | "rol" | "inc" | "dec" => {
-                self.ram.clear();
-                self.store = None;
-                self.high = None;
+                self.forget_memory();
             }
             _ => {}
         }
         if matches!(op.name, "tdc" | "tsc" | "mvn" | "mvp") {
-            self.b = None;
+            self.b = if op.name == "tdc" && byte == Some(true) {
+                self.dp.map(|d| (d >> 8) as u8)
+            } else if matches!(op.name, "mvn" | "mvp") && byte == Some(true) {
+                Some(255)
+            } else {
+                None
+            };
         }
         if next.m != byte {
             match (byte, next.m) {
@@ -510,9 +818,18 @@ impl Facts {
                 }
             }
         }
-        if next.x != index {
-            self.x = Unknown;
-            self.y = Unknown;
+        if next.x != index || next.x == Some(true) {
+            for v in [&mut self.x, &mut self.y] {
+                if next.x == Some(true) {
+                    if let Constant(n) = v {
+                        *n &= 255;
+                    } else if index != Some(true) {
+                        *v = Unknown;
+                    }
+                } else if index != Some(true) {
+                    *v = Unknown;
+                }
+            }
         }
         if self.stack.len() > 32 {
             self.invalidate();

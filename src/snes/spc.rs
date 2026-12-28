@@ -22,6 +22,7 @@ pub(super) fn header(h: &[u8; 256]) -> Option<Cartridge> {
     }
     let reset = u16::from_le_bytes([h[37], h[38]]);
     Some(Cartridge {
+        capture: Default::default(),
         review: Default::default(),
         spc: Some(Registers {
             a: h[39],
@@ -261,6 +262,7 @@ pub(super) fn discover(cart: &Cartridge, ram: &[u8]) -> Result<Discovery> {
         }
     }
     cells[cart.reset as usize].label = true;
+    let mut dsp = None;
     let mut page = None;
     let mut inputs = std::collections::BTreeMap::new();
     for (p, c) in cells.iter().enumerate() {
@@ -268,10 +270,12 @@ pub(super) fn discover(cart: &Cartridge, ram: &[u8]) -> Result<Discovery> {
             continue;
         }
         if !c.is_start() {
+            dsp = None;
             page = None;
             continue;
         }
         if c.label {
+            dsp = None;
             page = if p == usize::from(cart.reset)
                 && !edges
                     .iter()
@@ -282,7 +286,32 @@ pub(super) fn discover(cart: &Cartridge, ram: &[u8]) -> Result<Discovery> {
                 None
             };
         }
+        // A pair of immediate writes to DSPADDR and DSPDATA identifies
+        // the selected hardware register even without a running DSP.
+        let previous = dsp.take();
         if let Some(access) = io(ram, p, page == Some(0)) {
+            if ram[p] == 0x8f && access.target == 0xf2 {
+                dsp = Some(ram[p + 1]);
+            }
+            if ram[p] == 0x8f
+                && access.target == 0xf3
+                && let Some(reg @ 0..=127) = previous
+            {
+                edges.insert(Edge {
+                    source: p as u32,
+                    target: u32::from(reg),
+                    kind: "dsp_write",
+                    evidence: "dsp_register",
+                });
+                if reg == 0x5d {
+                    edges.insert(Edge {
+                        source: p as u32,
+                        target: u32::from(ram[p + 1]) << 8,
+                        kind: "data",
+                        evidence: "dsp_directory",
+                    });
+                }
+            }
             edges.insert(access);
         }
         let op = ram[p];
@@ -323,6 +352,7 @@ pub(super) fn discover(cart: &Cartridge, ram: &[u8]) -> Result<Discovery> {
         };
     }
     let mut code = Discovery {
+        ranges: Default::default(),
         transfers: Default::default(),
         inputs,
         cells,

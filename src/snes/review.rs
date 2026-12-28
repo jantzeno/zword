@@ -127,6 +127,7 @@ pub(super) fn load(
     rom: &[u8],
 ) -> Result<()> {
     if let Some(v) = view::read(path)? {
+        super::capture::load(root, &v, cart, &rom[..cart.rom_bytes])?;
         let (r, set) = saved(root, &v.owner()?, revision)?;
         cart.review = Review::parse(cart, rom, r, set)?;
     } else {
@@ -198,6 +199,7 @@ pub fn refine(
         "incompatible cartridge"
     );
     let rom = &raw[cart.prefix_bytes..][..cart.rom_bytes];
+    super::capture::load(root, &v, &mut cart, rom)?;
     cart.review = Review::parse(&cart, rom, n, set)?;
     discovery::discover(&cart, rom, trace.as_deref())?;
     let revision = match annotations::apply(

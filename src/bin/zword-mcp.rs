@@ -4779,6 +4779,8 @@ impl FunctionRef {
 struct DecompileOneCallRequest {
     /// SNES only. structured (default) or instruction.
     snes_style: Option<String>,
+    /// Optional 65C816 or SA-1 entry mode. emulation, m8x8, m8x16, m16x8 or m16x16.
+    snes_mode: Option<String>,
     #[serde(flatten)]
     binary: BinaryRef,
     #[serde(flatten)]
@@ -12055,7 +12057,12 @@ impl Zword {
             Ok(style) => style,
             Err(e) => return failure(e),
         };
+        let snes_mode = match request.snes_mode.as_deref().map(str::parse).transpose() {
+            Ok(mode) => mode,
+            Err(e) => return failure(e),
+        };
         let options = onecall::DecompileOptions {
+            snes_mode,
             snes_style,
             offset: request.offset.unwrap_or(0),
             max_bytes: request.max_bytes.unwrap_or(onecall::MCP_DECOMPILE_BYTES),
@@ -12071,6 +12078,9 @@ impl Zword {
         } else {
             request.function.arguments()
         };
+        if let Some(mode) = snes_mode {
+            arguments["snes_mode"] = json!(mode);
+        }
         if let Some(style) = snes_style {
             arguments["snes_style"] = json!(style);
         }
@@ -19853,7 +19863,7 @@ mod tests {
             .await;
         assert_eq!(small.is_error, Some(true));
         for style in ["instruction", "structured"] {
-            let args = json!({"binary_id":saved["binary_id"],"address":"0x8004","snes_style":style,"detail":"full"});
+            let args = json!({"binary_id":saved["binary_id"],"address":"0x8004","snes_style":style,"snes_mode":"m16x16","detail":"full"});
             let answer = structured(
                 service
                     .decompile(Parameters(serde_json::from_value(args)?))
@@ -23016,6 +23026,7 @@ mod tests {
     ) -> Parameters<DecompileOneCallRequest> {
         Parameters(DecompileOneCallRequest {
             snes_style: None,
+            snes_mode: None,
             entry: false,
             export: None,
             max_reply_bytes: None,

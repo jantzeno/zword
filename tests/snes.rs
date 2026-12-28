@@ -1105,3 +1105,229 @@ fn snes_structural_previews_and_explicit_raw_fallback() {
     assert_eq!(read("raw/cpu-unmapped.bin"), vec![0; 64]);
     assert!(!root.join("out/tilemaps/cpu-unmapped.png").exists());
 }
+
+#[test]
+fn shared_interrupt_entry_modes_are_local_to_the_pin() {
+    let tmp = Scratch::new("snes-shared-mode");
+    let root = &tmp.0;
+    let mut rom = snes(&[0x60, 0xc2, 0x30, 0x48, 0xda, 0x40]);
+    for p in [0x7fea, 0x7ffa] {
+        rom[p..p + 2].copy_from_slice(&0x8001u16.to_le_bytes());
+    }
+    fs::write(root.join("rom"), rom).unwrap();
+    let v = cli(root, &["snes-analyze", "rom"]);
+    let id = v["binary_id"].as_str().unwrap();
+    let decompile = |mode: Option<&str>| {
+        let mut args = vec!["decompile", id, "0x8001", "--detail", "full"];
+        if let Some(mode) = mode {
+            args.extend(["--snes-mode", mode])
+        }
+        cli(root, &args)
+    };
+    assert!(
+        !Command::new(env!("CARGO_BIN_EXE_zword"))
+            .current_dir(root)
+            .args(["decompile", id, "0x8000", "--snes-mode", "m16x16"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let shared = decompile(None);
+    let native = decompile(Some("m8x8"));
+    let emulation = decompile(Some("emulation"));
+    assert!(shared["pseudocode"].as_str().unwrap().contains("/* gap */"));
+    for (output, width) in [(&native, 16), (&emulation, 8)] {
+        assert!(
+            output["pseudocode"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("push{width}(A{width})")),
+            "{output}"
+        );
+    }
+    assert_ne!(
+        native["decompilation"]["artifact_id"],
+        emulation["decompilation"]["artifact_id"]
+    );
+    assert_eq!(
+        shared["decompilation"]["artifact_id"],
+        decompile(None)["decompilation"]["artifact_id"]
+    );
+}
+
+#[test]
+fn capture_states_and_unbounded_streams_are_view_local() {
+    let tmp = Scratch::new("snes-capture-states");
+    let root = &tmp.0;
+    let mut rom = snes(&[0x60, 0x7c, 0x20, 0x80]);
+    rom[0x22..0x24].copy_from_slice(&0x8010u16.to_le_bytes());
+    rom[0x10] = 0x60;
+    rom[64..70].copy_from_slice(&[254, 7, 254, 2, 254, 0]);
+    fs::write(root.join("rom"), rom).unwrap();
+    let v = cli(root, &["snes-analyze", "rom"]);
+    let evidence = serde_json::json!({"version":2,"binary_id":v["parent_binary_id"],
+        "states":[{"pc":32769,"opcode":124,"emulation":false,"status":0,"x":2,"dp":0,"db":0}],
+        "streams":[{"offset":64,"decoded_length":3,"pc":32769}]});
+    let args = ["snes-analyze", "rom", "--capture", "observations"];
+    fs::write(root.join("observations"), evidence.to_string()).unwrap();
+    let saved = cli(root, &args);
+    let id = saved["binary_id"].as_str().unwrap();
+    assert_eq!(saved["coverage"]["instructions"], 3, "{saved}");
+    assert_eq!(
+        cli(root, &["snes-analyze", "rom"])["coverage"]["instructions"],
+        1
+    );
+    let rows = cli(root, &["snes-assets", id, "--address", "0x8040"]);
+    let rows = rows["assets"].as_array().unwrap();
+    let stream = rows.iter().find(|a| a["length"].is_null()).unwrap();
+    assert!(
+        rows.iter()
+            .any(|a| a["params"]["compression"] == "byte_rle" && a["length"] == 6)
+    );
+    assert!(
+        !Command::new(env!("CARGO_BIN_EXE_zword"))
+            .current_dir(root)
+            .args([
+                "snes-extract",
+                id,
+                stream["key"].as_str().unwrap(),
+                "--output",
+                "bad"
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(!root.join("bad").exists());
+    cli(
+        root,
+        &[
+            "snes-extract",
+            id,
+            "--include-candidates",
+            "--output",
+            "bulk",
+        ],
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("bulk/manifest.json")).unwrap()).unwrap();
+    let exported = manifest["assets"].as_array().unwrap();
+    assert!(
+        exported
+            .iter()
+            .all(|a| a["key"] != stream["key"] && a["length"].is_u64())
+    );
+    assert!(
+        exported
+            .iter()
+            .any(|a| a["offset"] == 64 && a["length"] == 6)
+    );
+    assert!(
+        !exported
+            .iter()
+            .any(|a| a["offset"] == 64 && a["length"] == 1)
+    );
+    let export = cli(root, &["snes-export", id, "--output", "project"]);
+    assert_eq!(export["instructions"], 3);
+    for change in [
+        serde_json::json!({"opcode":0}),
+        serde_json::json!({"next_pc":0}),
+        serde_json::json!({"status":16,"x":256}),
+        serde_json::json!({"status_mask":32}),
+    ] {
+        let mut evidence = evidence.clone();
+        evidence["states"][0]
+            .as_object_mut()
+            .unwrap()
+            .extend(change.as_object().unwrap().clone());
+        fs::write(root.join("observations"), evidence.to_string()).unwrap();
+        assert!(
+            !Command::new(env!("CARGO_BIN_EXE_zword"))
+                .current_dir(root)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+}
+
+#[test]
+fn indirect_hdma_separates_table_and_payload() {
+    let tmp = Scratch::new("snes-hdma");
+    let root = &tmp.0;
+    let mut b = vec![];
+    for (reg, value) in [
+        (0x4300u16, 0x42),
+        (0x4301, 0x22),
+        (0x4302, 0),
+        (0x4303, 0x81),
+        (0x4304, 0),
+        (0x4307, 0),
+        (0x420c, 1),
+    ] {
+        b.extend([0xa9, value, 0x8d, reg as u8, (reg >> 8) as u8]);
+    }
+    b.push(0x60);
+    b.resize(256, 0);
+    b.extend([0x82, 0x20, 0x81, 0]);
+    fs::write(root.join("rom"), snes(&b)).unwrap();
+    let v = cli(root, &["snes-analyze", "rom"]);
+    let rows = cli(root, &["snes-assets", v["binary_id"].as_str().unwrap()]);
+    for (kind, p) in [("table", 256), ("raw", 288)] {
+        assert!(
+            rows["assets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["kind"] == kind && a["offset"] == p && a["length"] == 4)
+        );
+    }
+}
+
+#[test]
+fn spc_dsp_sample_write_is_a_candidate_only_on_page_zero() {
+    let tmp = Scratch::new("dsp-sample");
+    let root = &tmp.0;
+    let mut raw = vec![0u8; 0x10210];
+    raw[..35].copy_from_slice(b"SNES-SPC700 Sound File Data v0.30\x1a\x1a");
+    raw[37..39].copy_from_slice(&0x200u16.to_le_bytes());
+    raw[0x1015d] = 4;
+    raw[0x504..0x508].copy_from_slice(&[0, 6, 0, 6]);
+    raw[0x700] = 1;
+    for (op, found) in [(0x20, true), (0x40, false)] {
+        raw[0x300..0x308].copy_from_slice(&[op, 0x8f, 4, 0xf2, 0x8f, 1, 0xf3, 0xff]);
+        fs::write(root.join("sample.spc"), &raw).unwrap();
+        let v = cli(root, &["snes-analyze", "sample.spc"]);
+        let code = cli(
+            root,
+            &["decompile", v["binary_id"].as_str().unwrap(), "0x200"],
+        );
+        assert_eq!(
+            code["pseudocode"].as_str().unwrap().contains("DSP SRCN0"),
+            found
+        );
+        let rows = cli(
+            root,
+            &[
+                "snes-assets",
+                v["binary_id"].as_str().unwrap(),
+                "--kind",
+                "brr",
+                "--evidence",
+                "candidate",
+            ],
+        );
+        assert_eq!(
+            rows["assets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["offset"] == 0x600 && r["length"] == 9),
+            found
+        );
+    }
+}

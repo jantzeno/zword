@@ -5,6 +5,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 
+mod capture;
 pub(crate) mod cpu;
 mod discovery;
 mod export;
@@ -38,6 +39,8 @@ pub struct Vector {
 pub struct Cartridge {
     #[serde(skip)]
     review: review::Review,
+    #[serde(skip)]
+    capture: capture::Capture,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spc: Option<spc::Registers>,
     pub title: String,
@@ -157,6 +160,7 @@ pub(crate) fn probe(file: &mut (impl Read + Seek), length: u64) -> io::Result<Op
         })
         .collect();
         found = Some(Cartridge {
+            capture:Default::default(),
             spc:None,
             review:Default::default(),
             title: h[..21]

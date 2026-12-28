@@ -151,6 +151,16 @@ CPU, SA-1, Super FX or SPC700 view with its binary ID. A saved trace
 affects only the selected view. Each request covers one routine with
 up to 4,096 instructions.
 
+For shared 65C816 and SA-1 routines, `--snes-mode` selects an entry state
+for one decompilation. MCP `decompile` accepts `snes_mode`. Choose
+`emulation`, `m8x8`, `m8x16`, `m16x8` or `m16x16`. For example, run
+`zword decompile "$view" "$entry" --snes-mode m16x8 --detail full`.
+The selection must agree with known entry flags. It is saved in the
+decompilation pin and leaves discovery, reviews and assembly unchanged.
+Without a selection, conflicting widths produce an inline gap. Even a
+selected path may lose its width after a status pull from unknown memory.
+Use the instruction style or diagnostics to inspect the reason.
+
 ```sh
 zword decompile "$view" 0x008000 --snes-style instruction --text
 zword decompile "$view" 0x008000 --detail full --evidence
@@ -240,6 +250,18 @@ candidates use the DSP directory, voice sample numbers and BRR end flags.
 Stored and decoded lengths can differ. Gaps in discovery can leave valid
 data unrecognized. Check `catalog_limited` for the 16,384-asset limit.
 
+A bounded index can establish an array extent or a table of two- or
+three-byte pointers. Counted copy loops and block moves can establish a
+source range. DMA records include the port sequence for each transfer
+mode. An HDMA table must terminate in bounds. Indirect payloads are
+listed separately when their bank and length are known. Configured
+graphics bases and addressing can narrow a VRAM upload to a particular
+format. Conflicting interpretations remain candidates. Normal SA-1 DMA
+and variable-length reads can expose ROM ranges. Character conversion
+from RAM does not establish a ROM source. In SPC snapshots, an immediate
+DSP register selection and sample-number write can suggest additional
+samples in the snapshot directory. These remain candidates.
+
 ### Optional capture
 
 Supply `snes-analyze input.sfc --capture evidence.json` or pass the imported
@@ -265,7 +287,40 @@ bytes at payload `offset` and a byte offset `target` in `rom`, `wram`, `vram`,
 in the input. Use `read`, `write`, `transfer` or `snapshot`. The last requires
 `bytes`. Any supplied bytes must match the source exactly. Only report
 mappings established by the capture. Split noncontiguous transfers into
-separate records. The limit is 8 MiB and 16,384 events.
+separate records. The limit is 8 MiB and 16,384 records across all arrays.
+
+Version 2 also accepts main CPU instruction samples and compressed stream
+observations for cartridge inputs. Supply any combination of `events`,
+`states` and `streams`. This example assumes a matching indexed jump.
+
+```json
+{
+  "version": 2,
+  "binary_id": "<original imported input ID>",
+  "states": [
+    {"pc":32769,"opcode":124,"emulation":false,"status":0,
+     "status_mask":48,"x":2,"dp":0,"db":0}
+  ],
+  "streams": [{"offset":64,"pc":32769,"decoded_length":3}]
+}
+```
+
+A state describes the instant before an instruction. Supply the CPU
+address, opcode, emulation flag and status. The optional status mask
+defaults to 255. Include M and X in the mask and clear unobserved bits
+in the value. Supply known registers as `a`, `x`, `y`, `s`, `dp` and
+`db`. The accumulator includes its high byte. An optional `next_pc`
+must itself be observed in the selected evidence. Array order implies
+no control flow. Instruction bytes, widths, boundaries and register
+ranges are checked before the view is saved.
+
+A stream requires its stored payload `offset`. Optional fields are
+`pc`, stored `length`, `decoded_length` and destination `output_wram`
+as a byte offset in WRAM. An unknown stored length appears as
+`length: null` in `snes-assets`. The marker owns no bytes and cannot be
+extracted. Bounded probes for `lc_lz2` and `byte_rle` begin only at
+reported starts. Matches appear as separate candidates and must agree
+with any supplied lengths. Review them before using the decoded bytes.
 
 ### Review formats and dependencies
 
@@ -432,7 +487,15 @@ Addresses are in the originating processor's address space. A
 destination is unknown. A `pointer_location` identifies the
 operand location, which may be in RAM. It does not assert a destination. Indirect dispatch, nonstandard
 return sequences and ambiguous widths can leave large regions undiscovered.
-The walk limits call depth to 32 and uses the discovery candidate budget.
+The walk tracks known arithmetic, carry, status bytes, mirrored RAM and
+ROM-backed copies. It keeps up to 32 known RAM bytes and 16 copy spans
+per path. Writes invalidate overlapping evidence. Unknown reads stay
+unknown. Some loops that call a dispatcher can take up to 32 extra paths
+and 4,096 additional steps per walk. The per-path write budget is 64 KiB.
+Call depth is limited to 32 with up to 64 contexts for a given call site,
+target and parent call site. The global discovery budget still applies.
+Super FX can follow computed register targets when the inputs and
+operation are known. Delay slots still execute before the transfer.
 A known indirect operand may identify a pointer location without proving
 the size of its table. Unresolved regions stay editable as `.db` lines.
 The export summary distinguishes observed, inferred, pointer, header,

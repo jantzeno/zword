@@ -60,6 +60,16 @@ instructions. A matching rebuild alone cannot establish code boundaries.
 To retain the normalized observations, add `--save-trace /private/states.tsv`.
 Choose a new file outside the input and reference directories. Pass the
 result to `snes-export --trace` to repeat the analysis locally.
+
+With `--assets` or `--save-capture /private/evidence.json`, the reference
+check also normalizes available CPU register samples, individual verified
+video writes and decompression starts into a version 2 capture. The
+harness rebuilds a separate view with both observations selected, checks
+the listing again and pages through asset candidates to verify stream
+starts. Only `--save-capture` keeps the JSON. Choose a new path outside
+both input trees and keep the file private. It can contain payload bytes.
+To reproduce that view use `snes-analyze` with both `--trace` and `--capture`.
+
 ## Optional data and asset checks
 
 Add `--assets` to export each view into a fresh temporary directory and
@@ -73,7 +83,9 @@ only.
 
 With `--reference`, the optional `corpus/analysis/asset-inventory.tsv`
 and `asset-rom-coverage.tsv` supply known extents and data ranges for
-the trace view. The replay compares stream offsets in `decompress.tsv`
+the trace view. A range inside known data can be a small part of a
+larger asset. Exact extents count distinct matching pairs of start offset and length.
+The replay compares stream offsets in `decompress.tsv`
 and looks for matching sequences in `proof-vram.bin`, `proof-oam.bin`
 and `proof-cgram.bin` when present. It tests ranges of at least 16 bytes
 with four or more distinct byte values. Matching a snapshot cannot

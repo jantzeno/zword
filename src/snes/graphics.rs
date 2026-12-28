@@ -279,6 +279,28 @@ impl Registers {
                 }
             }
             0x60..=0x6f if m.alt == 3 => {} // CMP only updates flags.
+            0x50..=0x6f | 0x71..=0x7f | 0xc1..=0xcf => {
+                let rhs = if m.alt & 2 != 0 {
+                    Some(n as u16)
+                } else {
+                    self.regs[n]
+                };
+                self.regs[dst] =
+                    self.regs[src]
+                        .zip(rhs)
+                        .and_then(|(x, y)| match (op.code >> 4, m.alt & 1) {
+                            (5, 0) => Some(x.wrapping_add(y)),
+                            (6, 0) => Some(x.wrapping_sub(y)),
+                            (7, 0) => Some(x & y),
+                            (7, _) => Some(x & !y),
+                            (12, 0) => Some(x | y),
+                            (12, _) => Some(x ^ y),
+                            _ => None, // ADC/SBC depend on carry.
+                        });
+                if dst == 15 {
+                    return (true, self.regs[15].map(|a| bank_pc(pc, a)));
+                }
+            }
             0xd0..=0xde | 0xe0..=0xee => {
                 self.regs[n] =
                     self.regs[n].map(|v| v.wrapping_add_signed(if op.code < 0xe0 { 1 } else { -1 }))
@@ -287,10 +309,12 @@ impl Registers {
             | 0x04
             | 0x40..=0x4b
             | 0x4d
-            | 0x4f..=0x8f
+            | 0x4f
+            | 0x70
+            | 0x80..=0x8f
             | 0x95..=0x97
             | 0x9e..=0x9f
-            | 0xc0..=0xcf
+            | 0xc0
             | 0xef => {
                 if op.code == 0x9f && m.alt & 1 != 0 {
                     self.regs[4] = None;

@@ -97,7 +97,10 @@ zword xref-to <binary-id> <index-id> 0xTARGET [--store DIR] [--offset N] [--limi
 zword xref-from <binary-id> 0xADDRESS <graph-artifact-id> [--store DIR] [--offset N] [--limit N]
 zword read-native-bytes <binary-id> 0xADDRESS [--store DIR] [--length N] [--allow-short]
 zword instructions-at <binary-id> 0xADDRESS [--store DIR] [--count N] [--snes-mode MODE]
-zword snes-analyze <file-or-binary-id> [--trace states.tsv] [--store DIR]
+zword snes-analyze <file-or-binary-id> [--trace states.tsv] [--capture evidence.json] [--store DIR]
+zword snes-assets <binary-id> [--evidence candidate] [--address HEX] [--offset N] [--limit N] [--store DIR]
+zword snes-asset <binary-id> <key> [--offset N] [--limit N] [--store DIR]
+zword snes-extract <binary-id> [key] --output DIR [--include-candidates] [--store DIR]
 zword snes-candidates <binary-id> [--offset N] [--limit N] [--store DIR]
 zword snes-refine <view-id> --edits JSON [--expected-revision N] [--store DIR]
 zword snes-export <file-or-binary-id> --output DIR [--store DIR] [--trace states.tsv | --revision N]
@@ -228,11 +231,17 @@ assumes nothing and names every value a function leaves outside D0. See
 A [SNES cartridge](snes.md) supports inspection, mapped reads and
 65C816 instruction windows. Routine and reference commands use static
 discovery by default. Use `snes-analyze` to save a view with optional CPU
-trace evidence. It returns a separate processor ID for Super FX or SA-1.
+traces and JSON captures. It returns a separate processor ID for Super FX or SA-1.
 Use `snes-candidates` to inspect unresolved transfers and `snes-refine` to
 record decisions on the saved view. Use `decompile` for structured
 pseudocode on 65C816, SA-1, Super FX or standalone SPC700 routines.
-Pass `--snes-style instruction` for one statement per instruction. Use `snes-export` to write a WLA-DX project to a new directory.
+Pass `--snes-style instruction` for one statement per instruction. For
+65C816 and SA-1, select a routine entry state with `--snes-mode` and one
+of `emulation`, `m8x8`, `m8x16`, `m16x8` or `m16x16`. This choice applies
+only to that decompilation. Use `snes-export` to write a WLA-DX project
+to a new directory. Use `snes-assets` to review speculative ranges and
+`snes-extract` for a separate gallery. A stream start with no known
+stored length stays out of the gallery.
 
 A Game Boy Advance ROM opens directly with `inspect`, `decompile` and the sweep
 commands. Use `firmware select` to map code the program copies to work RAM
