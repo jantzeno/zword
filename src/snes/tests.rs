@@ -180,3 +180,47 @@ fn two_byte_pulls_consume_one_word() {
     ]);
     assert!(result.cells[7].is_start());
 }
+
+#[test]
+fn hirom_vectors_and_mirrors_use_full_banks() {
+    let mut bytes = rom(4);
+    bytes.copy_within(HEADER, 0xffc0);
+    bytes[HEADER].fill(0);
+    bytes[0xffd5] = 0x31;
+    bytes[0xffd8] = 3;
+    bytes[0x8000..0x8004].copy_from_slice(&[0x5c, 0, 0, 0xc1]);
+    bytes[0x10000] = 0x60;
+    let cart = probe(&mut Cursor::new(&bytes), bytes.len() as u64)
+        .unwrap()
+        .unwrap();
+    for addr in [0x008000, 0x808000, 0xc08000, 0x408000] {
+        assert_eq!(cart.offset(addr), Some(0x8000));
+    }
+    for addr in [0x306000, 0x7e8000, 0x7fffff, 0x002100] {
+        assert_eq!(cart.offset(addr), None);
+    }
+    assert_eq!(cart.canonical(65536), 0xc10000);
+    let result = super::discovery::discover(&cart, &bytes, None).unwrap();
+    assert_eq!(result.cells[0x8000].size, 4);
+    assert!(result.cells[0x10000].is_start());
+}
+
+#[test]
+fn unusual_map_byte_requires_an_exact_payload_checksum_and_size() {
+    let mut bytes = rom(1);
+    bytes[0x7fd5] = 0x53;
+    let check = |b: &[u8]| {
+        probe(&mut Cursor::new(b), b.len() as u64)
+            .unwrap()
+            .is_some()
+    };
+    assert!(!check(&bytes));
+    let sum = bytes
+        .iter()
+        .fold(0u16, |s, b| s.wrapping_add(u16::from(*b)));
+    bytes[0x7fdc..0x7fde].copy_from_slice(&(!sum).to_le_bytes());
+    bytes[0x7fde..0x7fe0].copy_from_slice(&sum.to_le_bytes());
+    assert!(check(&bytes));
+    bytes[4] = 1;
+    assert!(!check(&bytes));
+}

@@ -2,11 +2,31 @@ use super::{BANK, Cartridge};
 use crate::image::{ImageInfo, Segment};
 
 impl Cartridge {
+    pub(super) fn bank_size(&self) -> usize {
+        if self.mapper == "hirom" {
+            2 * BANK
+        } else {
+            BANK
+        }
+    }
+    pub(super) fn header(&self) -> std::ops::Range<usize> {
+        let n = self.bank_size();
+        n - 64..n
+    }
+
+    pub(super) fn canonical(&self, offset: usize) -> u32 {
+        if self.mapper == "hirom" {
+            0xc00000 | offset as u32
+        } else {
+            canonical(offset)
+        }
+    }
+
     // Mirror the last, smaller ROM chip within the space left after the
     // larger ones. A 2.5 MiB game repeats its final 512 KiB four times.
     pub(super) fn bank_offset(&self, mut bank: usize) -> usize {
         let mut base = 0;
-        let mut size = self.rom_bytes / BANK;
+        let mut size = self.rom_bytes / self.bank_size();
         while bank >= size {
             let bit = 1usize << bank.ilog2();
             bank -= bit;
@@ -15,7 +35,7 @@ impl Cartridge {
                 base += bit;
             }
         }
-        (base + bank) * BANK
+        (base + bank) * self.bank_size()
     }
 
     pub(super) fn offset(&self, pc: u32) -> Option<usize> {
@@ -24,6 +44,12 @@ impl Cartridge {
             return None;
         }
         let window = bank & 0x7f;
+        if self.mapper == "hirom" {
+            if window < 0x40 && pc & 0x8000 == 0 {
+                return None;
+            }
+            return Some(self.bank_offset((window & 0x3f) as usize) + (pc as usize & 0xffff));
+        }
         if pc & 0x8000 == 0 && (window < 0x40 || window >= 0x70 && self.sram_size_code != 0) {
             return None;
         }
@@ -33,15 +59,20 @@ impl Cartridge {
     pub(crate) fn image(&self) -> ImageInfo {
         let mut segments = Vec::new();
         for address in (0..0x1000000).step_by(BANK) {
+            let full = self.mapper == "hirom" && address & 0x400000 != 0;
+            if full && address & 0x8000 != 0 {
+                continue;
+            }
+            let size = if full { 2 * BANK } else { BANK };
             let Some(offset) = self.offset(address) else {
                 continue;
             };
             segments.push(Segment {
                 name: None,
                 address: address.into(),
-                memory_size: BANK as u64,
+                memory_size: size as u64,
                 file_offset: (self.prefix_bytes + offset) as u64,
-                file_size: BANK as u64,
+                file_size: size as u64,
                 readable: true,
                 writable: false,
                 executable: true,

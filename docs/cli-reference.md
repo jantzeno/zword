@@ -222,7 +222,7 @@ arguments, result in D0, D2-D7 and A2-A6 preserved); the default, `none`,
 assumes nothing and names every value a function leaves outside D0. See
 [Motorola 68000 family](m68k.md) for what is supported.
 
-A [SNES LoROM cartridge](snes.md) supports inspection, mapped reads and
+A [SNES cartridge](snes.md) supports inspection, mapped reads and
 65C816 instruction windows. Use `snes-export` to write a standalone WLA-DX
 project to a new directory. Optional trace rows supply observed instruction
 starts and processor widths.

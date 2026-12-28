@@ -7277,7 +7277,7 @@ pub fn unsupported_input(path: &Path) -> Option<String> {
         | ArtifactKind::DyldCacheView
         | ArtifactKind::RawFirmwareView => return None,
         ArtifactKind::Snes => {
-            "SNES sweeps are unsupported. Use inspect to check the cartridge, then instructions-at or snes-export for standard LoROM."
+            "SNES sweeps are unsupported. Use inspect to check the cartridge, then instructions-at or snes-export for supported cartridges."
         }
         ArtifactKind::Unknown => {
             "unrecognized input format: it has no ELF, PE, Mach-O, COFF, WebAssembly, JVM, DEX \

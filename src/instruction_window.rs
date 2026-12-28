@@ -456,7 +456,16 @@ fn snes_window(
             "No cartridge ROM at this CPU address.",
         ));
     }
-    let limit = ((window.requested_count + 1) * 4).min(0x8000 - (address as usize & 0x7fff));
+    let remaining = image
+        .info
+        .segments
+        .iter()
+        .find_map(|s| {
+            let delta = address.checked_sub(s.address)?;
+            (delta < s.file_size).then(|| (s.file_size - delta) as usize)
+        })
+        .context("missing SNES ROM segment")?;
+    let limit = ((window.requested_count + 1) * 4).min(remaining);
     let mapped = match read_verified_code(image, address, limit) {
         Ok(mapped) => mapped,
         Err(error) => return Ok(window.stop(Failed, ReadFailed, format!("{error:#}"))),

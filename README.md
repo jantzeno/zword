@@ -246,7 +246,7 @@ zword sweep-export ./app --output app.tsv     # decompile everything
 | **Apple** | IPSW, kernelcaches, dyld shared caches with subcaches, chained fixups, Objective-C and Swift metadata, IMG4/IM4P, iBoot, SEP, RTKit, DeviceTree, APFS, OTA and cryptex archives |
 | **Managed and bytecode** | .NET CIL, Android DEX, Java class, JAR and JMOD, WebAssembly |
 | **Containers** | ZIP, IPA, APK, UDIF disk images, HFS+, APFS, static archives (`.a`, `.lib`) and objects |
-| **Consoles** | PS1, PS2 and PS3 executables, Wii U RPX and RPL ([limits](docs/wiiu.md)), [PlayStation Vita](docs/playstation-vita.md) modules (unencrypted SELF and SCE ELF), original Xbox XBE, PlayStation 1–5 disc and package formats, [Game Boy Advance ROMs](docs/gba.md), and [SNES LoROM disassembly and WLA-DX export](docs/snes.md) |
+| **Consoles** | PS1, PS2 and PS3 executables, Wii U RPX and RPL ([limits](docs/wiiu.md)), [PlayStation Vita](docs/playstation-vita.md) modules (unencrypted SELF and SCE ELF), original Xbox XBE, PlayStation 1–5 disc and package formats, [Game Boy Advance ROMs](docs/gba.md), and [SNES LoROM and HiROM disassembly and WLA-DX export](docs/snes.md) |
 | **Analysis** | Whole-binary function discovery; typed C pseudocode with recovered structs, arrays, switches and loops; cross-references; callers and callees; strings and their users; imports and exports; C++ classes and vtables; Go runtime tables; MSVC, Itanium, Rust and Swift demangling |
 
 [Apple platform](docs/apple-platform.md) · [Kernelcache](docs/kernelcache.md) · [dyld shared cache](docs/dyld-shared-cache.md) · [Objective-C and Swift](docs/objc-swift-metadata.md)

@@ -1,10 +1,9 @@
 //! Reachable code only. In particular, a JSL can consume its return
 //! address to find inline data, so never assume a call falls through.
 use super::{
-    BANK, Cartridge, HEADER,
+    Cartridge,
     cpu::{self, Addr, Op, State},
     facts::{Facts, Value},
-    mapping::canonical,
     trace,
 };
 use anyhow::Result;
@@ -79,7 +78,7 @@ fn conflict(cells: &mut [Cell], pos: usize) {
 pub(super) fn discover(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Result<Discovery> {
     let mut cells = vec![Cell::default(); rom.len()];
     let successors = if let Some(path) = trace {
-        trace::apply(path, rom, &mut cells)?
+        trace::apply(path, cart, rom, &mut cells)?
     } else {
         BTreeSet::new()
     };
@@ -96,8 +95,8 @@ pub(super) fn discover(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Re
             "next"
         };
         edges.insert(Edge {
-            source: canonical(src),
-            target: canonical(dest),
+            source: cart.canonical(src),
+            target: cart.canonical(dest),
             kind,
             evidence: "observed",
         });
@@ -111,7 +110,7 @@ pub(super) fn discover(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Re
             continue;
         }
         let pc = u32::from(v.address);
-        cells[pc as usize - BANK].label = true;
+        cells[cart.offset(pc).unwrap()].label = true;
         let state = if v.emulation {
             State::emulation()
         } else {
@@ -139,7 +138,7 @@ pub(super) fn discover(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Re
         .enumerate()
         .filter(|(_, c)| c.observed != 0)
         .map(|(i, c)| Work {
-            pc: canonical(i),
+            pc: cart.canonical(i),
             state: c.state,
             facts: Facts::default(),
             caller: None,
@@ -163,7 +162,7 @@ pub(super) fn discover(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Re
         }
         budget -= 1;
         let Some(pos) = cart.offset(pc) else { continue };
-        if HEADER.contains(&pos) {
+        if cart.header().contains(&pos) {
             continue;
         }
         if cells[pos].observed != 0 {
@@ -201,7 +200,9 @@ pub(super) fn discover(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Re
             }
         };
         let end = pos + op.len;
-        if pos % BANK + op.len > BANK || (pos < HEADER.start && end > HEADER.start) {
+        if pos % cart.bank_size() + op.len > cart.bank_size()
+            || (pos < cart.header().start && end > cart.header().start)
+        {
             cells[pos].issue = Some("mapping_boundary");
             continue;
         }
@@ -273,7 +274,7 @@ pub(super) fn discover(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Re
             if let Some((base, n)) = slot {
                 edge(base, "data", "pointer");
                 if let Some(p) = cart.offset(base)
-                    && p % BANK + n <= BANK
+                    && p % cart.bank_size() + n <= cart.bank_size()
                 {
                     for c in &mut cells[p..p + n] {
                         c.pointer = true;
@@ -306,7 +307,7 @@ pub(super) fn discover(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Re
             work.push(next.clone());
         }
         for target in targets {
-            let Some(dest) = cart.offset(target).filter(|i| !HEADER.contains(i)) else {
+            let Some(dest) = cart.offset(target).filter(|i| !cart.header().contains(i)) else {
                 cells[pos].issue = Some("unmapped_target");
                 edge(target, "candidate", "unmapped_target");
                 continue;
@@ -387,10 +388,10 @@ fn pointers(
         (op.value, 1)
     };
     let bytes = width * usize::from(count);
-    let Some(p) = cart
-        .offset(base)
-        .filter(|p| p % BANK + bytes <= BANK && !(*p < HEADER.end && *p + bytes > HEADER.start))
-    else {
+    let Some(p) = cart.offset(base).filter(|p| {
+        p % cart.bank_size() + bytes <= cart.bank_size()
+            && !(*p < cart.header().end && *p + bytes > cart.header().start)
+    }) else {
         return (None, vec![]);
     };
     let targets = rom[p..p + bytes]

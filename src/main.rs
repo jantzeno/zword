@@ -1569,7 +1569,7 @@ enum Command {
         #[arg(long, default_value_t = store::default_max_input_bytes())]
         max_input_bytes: u64,
     },
-    /// Generate a new, standalone WLA-DX project from a LoROM file or binary ID.
+    /// Generate a new, standalone WLA-DX project from a SNES cartridge file or binary ID.
     SnesExport {
         input: String,
         #[arg(long)]

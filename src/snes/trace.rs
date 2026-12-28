@@ -1,7 +1,7 @@
 //! Read the four instruction-state columns used by the Mesen capture
 //! workflow. A byte coverage flag alone cannot establish a boundary.
 use super::{
-    BANK, HEADER,
+    Cartridge,
     cpu::{self, State},
     discovery::Cell,
 };
@@ -10,6 +10,7 @@ use std::{collections::BTreeSet, fs::File, io::Read, path::Path};
 
 pub(super) fn apply(
     path: &Path,
+    cart: &Cartridge,
     rom: &[u8],
     cells: &mut [Cell],
 ) -> Result<BTreeSet<(usize, usize)>> {
@@ -61,7 +62,8 @@ pub(super) fn apply(
             .map_err(|_| anyhow::anyhow!("truncated trace instruction at {pos:#x}"))?;
         let end = pos + op.len;
         ensure!(
-            pos % BANK + op.len <= BANK && (end <= HEADER.start || pos >= HEADER.end),
+            pos % cart.bank_size() + op.len <= cart.bank_size()
+                && (end <= cart.header().start || pos >= cart.header().end),
             "trace overlaps a bank boundary or header at {pos:#x}"
         );
         let bit = 1 << (mx / 16 + 4 * e);

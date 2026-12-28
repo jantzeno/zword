@@ -17,6 +17,7 @@ pub use export::export;
 pub(crate) const FORMAT: &str = "snes";
 const BANK: usize = 0x8000;
 const MAX_ROM: usize = 128 * BANK;
+#[cfg(test)]
 const HEADER: std::ops::Range<usize> = 0x7fc0..0x8000;
 
 #[derive(Debug, Serialize)]
@@ -32,6 +33,8 @@ pub struct Cartridge {
     pub mapper: &'static str,
     pub map_mode: u8,
     pub fast_rom: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mapping_warning: Option<&'static str>,
     pub cartridge_type: u8,
     pub region: u8,
     pub revision: u8,
@@ -55,7 +58,7 @@ pub struct Report {
     pub checksum_valid: bool,
 }
 
-// Probe at most two 64-byte headers. A file extension is not evidence.
+// Only nonstandard map bytes require payload validation during probing.
 pub(crate) fn probe(file: &mut (impl Read + Seek), length: u64) -> io::Result<Option<Cartridge>> {
     if length > (MAX_ROM + 512) as u64 {
         return Ok(None);
@@ -78,21 +81,39 @@ pub(crate) fn probe(file: &mut (impl Read + Seek), length: u64) -> io::Result<Op
         let reset = word(60);
         if !matches!(
             (end == BANK, mode & !0x10),
-            (true, 0x20 | 0x22 | 0x23) | (false, 0x21)
+            (true, 0x20 | 0x22 | 0x23 | 0x43) | (false, 0x21)
         ) || !(5..=12).contains(&h[23])
+            || size % end != 0
             || reset < 0x8000
             || reset == 0xffff
             || word(28) != !word(30)
         {
             continue;
         }
+        if mode & !0x10 == 0x43 {
+            // Some older LoROMs put an ASCII byte here. Require the entire
+            // payload to corroborate this exceptional header.
+            if mode != 0x53 || h[22] != 0 || size != (1024usize << h[23]) || reset >= 0xffc0 {
+                continue;
+            }
+            file.seek(SeekFrom::Start(prefix as u64))?;
+            let mut buf = [0u8; 8192];
+            let mut sum = 0u16;
+            for _ in 0..size / buf.len() {
+                file.read_exact(&mut buf)?;
+                sum = buf.iter().fold(sum, |s, b| s.wrapping_add(u16::from(*b)));
+            }
+            if sum != word(30) {
+                continue;
+            }
+        }
         if found.is_some() {
             return Ok(None);
         }
         let unsupported = match (mapper, mode, h[22]) {
-            ("hirom", _, _) => Some("HiROM disassembly is unsupported"),
+            ("hirom", 0x21 | 0x31, 0..=2) => None,
             (_, _, 0x13..=0x15 | 0x1a) => Some("Super FX disassembly is unsupported"),
-            (_, 0x20 | 0x30, 0..=2) => None,
+            (_, 0x20 | 0x30 | 0x53, 0..=2) => None,
             _ => Some("unsupported SNES mapper or enhancement chip"),
         };
         let vectors = [
@@ -129,7 +150,8 @@ pub(crate) fn probe(file: &mut (impl Read + Seek), length: u64) -> io::Result<Op
                 .into(),
             mapper,
             map_mode: mode,
-            fast_rom: mode & 0x10 != 0,
+            fast_rom: mode!=0x53 && mode & 0x10 != 0,
+            mapping_warning:(mode==0x53).then_some("Nonstandard map byte $53. LoROM inferred from header, declared size and payload checksum."),
             cartridge_type: h[22],
             region: h[25],
             revision: h[27],
@@ -155,9 +177,10 @@ pub(crate) fn read(file: &mut (impl Read + Seek), length: u64) -> Result<(Report
     ensure!(file.read(&mut [0])? == 0, "cartridge length changed");
     let rom = &bytes[cartridge.prefix_bytes..];
     let mut computed_checksum = 0u16;
-    for bank in 0..(rom.len() / BANK).next_power_of_two() {
+    let bank_size = cartridge.bank_size();
+    for bank in 0..(rom.len() / bank_size).next_power_of_two() {
         let start = cartridge.bank_offset(bank);
-        for &b in &rom[start..start + BANK] {
+        for &b in &rom[start..start + bank_size] {
             computed_checksum = computed_checksum.wrapping_add(u16::from(b));
         }
     }

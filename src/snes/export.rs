@@ -1,8 +1,7 @@
 use super::{
-    BANK, Cartridge, HEADER, MAX_ROM,
+    Cartridge, MAX_ROM,
     cpu::{self, Addr, Op},
     discovery::{self, Cell},
-    mapping::canonical,
 };
 use crate::{onecall, store};
 use anyhow::{Context, Result, bail};
@@ -54,15 +53,16 @@ fn instruction(
     cart: &Cartridge,
     cells: &[Cell],
 ) -> Result<()> {
-    let pc = canonical(pos);
+    let pc = cart.canonical(pos);
     let mut label = None;
     // A symbolic long address would change a bank mirror’s encoding.
     if let Some(target) = op.target(pc).filter(|_| op.name != "per")
         && let Some(dest) = cart.offset(target)
         && cells[dest].label
         && cells[dest].is_start()
-        && target == canonical(dest)
-        && dest / BANK < 0x7e
+        && target == cart.canonical(dest)
+        && dest / cart.bank_size() < 0x7e
+        && !(cart.mapper == "hirom" && op.len == 4)
     {
         let suffix = ["", "", "b", "w", "l"][op.len];
         label = Some(format!("L{dest:06X}.{suffix}"));
@@ -101,7 +101,7 @@ pub fn export(
     let (prefix, rom) = bytes.split_at(cart.prefix_bytes);
     let discovery = discovery::discover(cart, rom, trace)?;
     let cells = &discovery.cells;
-    let banks = rom.len() / BANK;
+    let banks = rom.len() / cart.bank_size();
     store::create_private_directory(output)
         .with_context(|| format!("export requires a new directory at {}", output.display()))?;
     let src = output.join("src");
@@ -112,17 +112,19 @@ pub fn export(
         f.flush()?;
         Ok(())
     };
+    let size = cart.bank_size();
+    let origin = 0x10000 - size;
     let mut main = create(&src.join("main.s"))?;
     writeln!(
         main,
-        ".MEMORYMAP\n  SLOTSIZE $8000\n  DEFAULTSLOT 0\n  SLOT 0 $8000\n.ENDME\n.ROMBANKSIZE $8000\n.ROMBANKS {banks}"
+        ".MEMORYMAP\n  SLOTSIZE ${size:04X}\n  DEFAULTSLOT 0\n  SLOT 0 ${origin:04X}\n.ENDME\n.ROMBANKSIZE ${size:04X}\n.ROMBANKS {banks}"
     )?;
-    // .LOROM reserves the speed byte and .SNESHEADER recomputes the checksum.
+    // .LOROM reserves the speed byte and .SNEScart.header() recomputes the checksum.
     let mut header = create(&src.join("hdr.asm"))?;
     write_data(
         &mut header,
-        &rom[HEADER],
-        HEADER.start,
+        &rom[cart.header()],
+        cart.header().start,
         "header and vectors",
     )?;
     header.flush()?;
@@ -139,8 +141,8 @@ pub fn export(
             out,
             ".BANK {bank} SLOT 0\n.ORG $0000\n.SECTION \"Bank{bank}\" FORCE"
         )?;
-        let mut pos = bank * BANK;
-        let end = pos + BANK;
+        let mut pos = bank * cart.bank_size();
+        let end = pos + cart.bank_size();
         while pos < end {
             let c = cells[pos];
             if let Some(reason) = c.issue {
@@ -150,12 +152,12 @@ pub fn export(
                 }
                 writeln!(out, "; {pos:06X} {reason}")?;
             }
-            if c.label && pos != HEADER.start {
+            if c.label && pos != cart.header().start {
                 writeln!(out, "L{pos:06X}:")?;
             }
-            let (kind, n) = if pos == HEADER.start {
+            let (kind, n) = if pos == cart.header().start {
                 writeln!(out, ".include \"src/hdr.asm\"")?;
-                ("header", HEADER.len())
+                ("header", cart.header().len())
             } else if c.is_start() {
                 let op = cpu::decode(&rom[pos..], c.state)
                     .map_err(|_| anyhow::anyhow!("lost instruction state at {pos:#x}"))?;
@@ -172,7 +174,7 @@ pub fn export(
                 let kind = data_kind(c);
                 let mut until = pos + 1;
                 while until < end
-                    && until != HEADER.start
+                    && until != cart.header().start
                     && !cells[until].label
                     && !cells[until].is_start()
                     && cells[until].issue.is_none()

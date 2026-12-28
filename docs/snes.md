@@ -1,14 +1,16 @@
-# SNES LoROM cartridges
+# SNES cartridges
 
-Zword reads standard SlowROM and FastROM LoROM dumps with 32 KiB banks, up to
+Zword reads SlowROM and FastROM LoROM (32 KiB banks) and HiROM (64 KiB banks), up to
 4 MiB. It recognizes the cartridge from its internal header, without relying
 on the filename. ROMs can have a 512-byte copier prefix. A file must have
 one plausible header with a valid checksum/complement pair and a reset
 vector in ROM. A payload checksum mismatch is reported and the stored
-bytes are preserved. Inspection identifies HiROM and Super FX cartridges,
-but disassembly and export support only standard LoROM with map byte
-`$20` or `$30` and cartridge type `$00` through `$02`. A nonstandard
-map byte such as `$53` can leave the file unrecognized.
+bytes are preserved. Standard map bytes are `$20` and `$30` for LoROM, `$21` and `$31` for HiROM,
+with cartridge types `$00` through `$02`. Zword accepts the unusual LoROM
+map byte `$53` only for a ROM-only cartridge whose
+declared size and full checksum match. Inspection reports a mapping warning.
+HiROM uses the full banks at `$C0–FF` as canonical addresses. Reset and
+interrupt vectors still enter bank zero through the upper-half mirror.
 
 ## Inspect and disassemble
 
@@ -22,7 +24,7 @@ zword instructions-at "$id" 0x808100 --snes-mode m16x8
 
 Set `id` to the `binary_id` from the import. Use 24-bit hexadecimal CPU
 addresses. For example, `0x008000` and `0x808000` refer to the first
-payload byte. An instruction's `file_offset` counts from the start of the
+payload byte on LoROM. An instruction's `file_offset` counts from the start of the
 original input, including any prefix. Work RAM and I/O have no ROM backing.
 The segment list includes mirrors. An executable mapping can also hold data.
 
