@@ -387,3 +387,24 @@ fn spc700_operand_lengths_and_wrapping_branches() {
         Some(0xffff)
     );
 }
+
+#[test]
+fn snes_dma_records_direction_step_and_full_count() {
+    for (control, step) in [(0, 1), (0x10, -1), (0x08, 0), (0x81, 1)] {
+        let mut program = vec![];
+        for (i, v) in [control, 0x18, 0, 0x81, 0, 0, 0].into_iter().enumerate() {
+            program.extend([0xa9, v, 0x8d, i as u8, 0x43]);
+        }
+        program.extend([0xa9, 1, 0x8d, 0x0b, 0x42, 0x60]);
+        let d = walk(&program);
+        let t = d.transfers.first().unwrap();
+        assert_eq!(
+            (t.step, t.count, t.mode, t.reverse),
+            (step, Some(65536), control & 7, control & 128 != 0)
+        );
+        assert_eq!(
+            d.edges.iter().any(|e| e.evidence == "dma_source"),
+            !t.reverse
+        );
+    }
+}

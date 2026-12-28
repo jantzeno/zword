@@ -77,8 +77,21 @@ pub(crate) fn name(pc: u32) -> Option<String> {
     Some(name.to_string())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+pub(super) struct Transfer {
+    pub pc: u32,
+    pub channel: u8,
+    pub source: u32,
+    pub port: u32,
+    pub mode: u8,
+    pub step: i8,
+    pub reverse: bool,
+    pub count: Option<usize>,
+    pub sa1: bool,
+}
 pub(super) fn track(
     sa1: bool,
+    transfers: &mut BTreeSet<Transfer>,
     edges: &mut BTreeSet<Edge>,
     pc: u32,
     f: &mut Facts,
@@ -157,18 +170,53 @@ pub(super) fn track(
                         && reg == 0x420b
                         && let Some((src, dst)) = dma(f, base)
                     {
-                        edges.insert(Edge {
-                            source: pc,
-                            target: src,
-                            kind: "data",
-                            evidence: "dma_source",
+                        let control = f.io[&base];
+                        let count =
+                            f.io.get(&(base + 5))
+                                .zip(f.io.get(&(base + 6)))
+                                .map(|(&a, &b)| match u16::from_le_bytes([a, b]) {
+                                    0 => 65536,
+                                    n => usize::from(n),
+                                });
+                        let reverse = control & 128 != 0;
+                        transfers.insert(Transfer {
+                            pc,
+                            source: src,
+                            port: dst,
+                            mode: control & 7,
+                            count,
+                            reverse,
+                            sa1: f.sa1,
+                            channel: ch as u8,
+                            step: if control & 8 != 0 {
+                                0
+                            } else if control & 16 != 0 {
+                                -1
+                            } else {
+                                1
+                            },
                         });
-                        edges.insert(Edge {
-                            source: pc,
-                            target: dst,
-                            kind: "hardware",
-                            evidence: "dma_write",
-                        });
+                        if !reverse {
+                            edges.insert(Edge {
+                                source: pc,
+                                target: src,
+                                kind: "data",
+                                evidence: "dma_source",
+                            });
+                            edges.insert(Edge {
+                                source: pc,
+                                target: dst,
+                                kind: "hardware",
+                                evidence: "dma_write",
+                            });
+                        } else {
+                            edges.insert(Edge {
+                                source: pc,
+                                target: dst,
+                                kind: "hardware",
+                                evidence: "dma_read",
+                            });
+                        }
                     }
                     f.io.retain(|r, _| *r & 0xfff0 != base);
                 }
@@ -181,9 +229,7 @@ pub(super) fn track(
 // A DMA source is a reference to data, never proof of its type or extent.
 fn dma(f: &Facts, base: u16) -> Option<(u32, u32)> {
     let reg = |i: u16| f.io.get(&(base + i)).copied();
-    if reg(0)? & 0x80 != 0 {
-        return None;
-    }
+    reg(0)?;
     Some((
         u32::from_le_bytes([reg(2)?, reg(3)?, reg(4)?, 0]),
         0x2100 + u32::from(reg(1)?),

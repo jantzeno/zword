@@ -19,10 +19,12 @@ use std::{
     path::Path,
 };
 
+pub mod assets;
 pub mod pseudocode;
 
 pub struct Index {
     rom: Vec<u8>,
+    events: Vec<assets::Event>,
     id: String,
     gsu: bool,
     sa1: bool,
@@ -34,6 +36,14 @@ pub struct Index {
 }
 
 pub fn analyze(root: &Path, rom: &str, trace: Option<&str>) -> Result<Value> {
+    analyze_with_capture(root, rom, trace, None)
+}
+pub fn analyze_with_capture(
+    root: &Path,
+    rom: &str,
+    trace: Option<&str>,
+    capture: Option<&str>,
+) -> Result<Value> {
     let path = store::open_snapshot_with_max_bytes(root, rom, Some(view::ROM_LIMIT))?;
     let trace_path = trace
         .map(|id| store::open_snapshot_with_max_bytes(root, id, Some(view::TRACE_LIMIT)))
@@ -43,9 +53,13 @@ pub fn analyze(root: &Path, rom: &str, trace: Option<&str>) -> Result<Value> {
         sa1: false,
         rom: rom.into(),
         trace: trace.map(str::to_owned),
+        capture: capture.map(str::to_owned),
     };
     let id = view.owner()?;
     let mut index = Index::build(rom, path.as_path(), trace_path.as_deref(), None)?;
+    if let Some(c) = capture {
+        index.events = assets::capture(root, c, rom, &index)?;
+    }
     view::publish(root, &view)?;
     if crate::annotations::revision(root, &id)? != 0 {
         index = Index::open(root, &id)?.ok_or_else(|| anyhow::anyhow!("missing SNES analysis"))?;
@@ -72,6 +86,10 @@ pub fn analyze(root: &Path, rom: &str, trace: Option<&str>) -> Result<Value> {
     }
     answer["parent_binary_id"] = json!(rom);
     answer["trace_id"] = json!(trace);
+    if let Some(id) = capture {
+        answer["capture_id"] = json!(id);
+        answer["capture_events"] = json!(index.events.len());
+    }
     Ok(answer)
 }
 
@@ -109,6 +127,9 @@ fn endpoints(cart: &Cartridge, e: &discovery::Edge) -> Option<(usize, usize)> {
 impl Index {
     /// Reject unrelated file sizes before opening or hashing a native snapshot.
     pub fn open(root: &Path, id: &str) -> Result<Option<Self>> {
+        Self::open_revision(root, id, None)
+    }
+    pub fn open_revision(root: &Path, id: &str, revision: Option<u64>) -> Result<Option<Self>> {
         let Ok(dir) = store::object_directory(root, id, false) else {
             return Ok(None);
         };
@@ -139,7 +160,7 @@ impl Index {
             return Ok(None);
         }
         let (rom, trace) = view::inputs(root, path.clone())?;
-        let mut index = Self::build(id, &rom, trace.as_deref(), Some((root, &path)))?;
+        let mut index = Self::build(id, &rom, trace.as_deref(), Some((root, &path, revision)))?;
         ensure!(!gsu || index.cart.superfx(), "expected Super FX cartridge");
         index.gsu = gsu;
         ensure!(
@@ -147,6 +168,11 @@ impl Index {
             "expected SA-1 cartridge"
         );
         index.sa1 = sa1;
+        if let Some(v) = view::read(&path)?
+            && let Some(c) = v.capture
+        {
+            index.events = assets::capture(root, &c, &v.rom, &index)?;
+        }
         Ok(Some(index))
     }
 
@@ -154,7 +180,7 @@ impl Index {
         id: &str,
         path: &Path,
         trace: Option<&Path>,
-        saved: Option<(&Path, &Path)>,
+        saved: Option<(&Path, &Path, Option<u64>)>,
     ) -> Result<Self> {
         let mut f = File::open(path)?;
         let length = f.metadata()?.len();
@@ -163,9 +189,9 @@ impl Index {
         if let Some(reason) = cart.unsupported {
             anyhow::bail!("{reason}");
         }
-        if let Some((root, recipe)) = saved {
+        if let Some((root, recipe, revision)) = saved {
             let rom = &raw[cart.prefix_bytes..];
-            super::review::load(root, recipe, None, &mut cart, rom)?;
+            super::review::load(root, recipe, revision, &mut cart, rom)?;
         }
         let code = discovery::discover(&cart, &raw[cart.prefix_bytes..][..cart.rom_bytes], trace)?;
         let mut index = Self::from_code(id, cart, code);
@@ -224,6 +250,7 @@ impl Index {
         }
         Self {
             rom: vec![],
+            events: vec![],
             id: id.to_string(),
             gsu: false,
             sa1: false,
@@ -450,6 +477,12 @@ impl Index {
         offset: usize,
         limit: usize,
     ) -> Result<Value> {
+        if direction == "references"
+            && let Subject::Name(k) = subject
+            && (self.cart.review.assets.contains_key(k) || k.contains('_') && self.has_asset(k))
+        {
+            return self.asset(k, offset, limit);
+        }
         if direction == "references" && !self.gsu {
             let reg = match subject {
                 Subject::Address(v) => u32::try_from(*v).ok().and_then(|pc| self.cart.register(pc)),
@@ -472,10 +505,15 @@ impl Index {
         let target = match subject {
             Subject::Address(v) => self.offset(*v),
             Subject::Name(name) => name
-                .strip_prefix('L')
-                .filter(|s| s.len() == 6)
+                .strip_prefix("data_")
                 .and_then(|s| usize::from_str_radix(s, 16).ok())
-                .filter(|&p| p < self.cart.rom_bytes && self.code.cells[p].label)
+                .filter(|&p| p < self.cart.rom_bytes)
+                .or_else(|| {
+                    name.strip_prefix('L')
+                        .filter(|s| s.len() == 6)
+                        .and_then(|s| usize::from_str_radix(s, 16).ok())
+                        .filter(|&p| p < self.cart.rom_bytes && self.code.cells[p].label)
+                })
                 .or_else(|| {
                     self.cart
                         .review

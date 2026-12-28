@@ -3008,6 +3008,8 @@ struct SnesRefineRequest {
 
 #[derive(Deserialize, JsonSchema)]
 struct SnesAnalyzeRequest {
+    /// Imported SNES memory and transfer JSON.
+    capture_id: Option<String>,
     /// Imported cartridge snapshot.
     binary_id: String,
     /// Imported instruction-state TSV snapshot.
@@ -6270,10 +6272,11 @@ impl Zword {
             None,
             Some(request.binary_id.clone()),
             move |state, _| {
-                zword::snes::nav::analyze(
+                zword::snes::nav::analyze_with_capture(
                     &state.store,
                     &request.binary_id,
                     request.trace_id.as_deref(),
+                    request.capture_id.as_deref(),
                 )
             },
         )
@@ -19663,6 +19666,7 @@ mod tests {
         let trace_id = store::snapshot_input(&trace, &root, 1024)?.binary_id;
         let service = test_service_with_store(root);
         let request = SnesAnalyzeRequest {
+            capture_id: None,
             binary_id,
             trace_id: Some(trace_id),
         };

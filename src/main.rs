@@ -1573,6 +1573,8 @@ enum Command {
     SnesAnalyze {
         input: String,
         #[arg(long)]
+        capture: Option<PathBuf>,
+        #[arg(long)]
         trace: Option<PathBuf>,
         #[arg(long, default_value = ".zword")]
         store: PathBuf,
@@ -4605,6 +4607,7 @@ fn run(command: Command) -> Result<()> {
         }
         Command::SnesAnalyze {
             input,
+            capture,
             trace,
             store,
         } => {
@@ -4612,10 +4615,14 @@ fn run(command: Command) -> Result<()> {
             let states = trace
                 .map(|p| store::snapshot_input(&p, &store, 32 * 1024 * 1024))
                 .transpose()?;
-            let result = zword::snes::nav::analyze(
+            let capture = capture
+                .map(|p| store::snapshot_input(&p, &store, 8 * 1024 * 1024))
+                .transpose()?;
+            let result = zword::snes::nav::analyze_with_capture(
                 &store,
                 &target.binary_id,
                 states.as_ref().map(|s| s.binary_id.as_str()),
+                capture.as_ref().map(|s| s.binary_id.as_str()),
             )?;
             println!("{result}");
         }

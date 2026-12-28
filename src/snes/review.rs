@@ -24,6 +24,16 @@ type Decisions = BTreeMap<String, Value>;
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Decision {
+    Asset {
+        address: String,
+        length: usize,
+        format: String,
+        #[serde(default)]
+        params: super::nav::assets::Params,
+    },
+    Reject {
+        asset: String,
+    },
     Entry {
         address: String,
         mode: Option<String>,
@@ -60,6 +70,9 @@ enum Decision {
 #[derive(Debug, Default)]
 pub(super) struct Review {
     pub revision: u64,
+    pub assets: BTreeMap<String, (usize, usize, String, super::nav::assets::Params)>,
+    pub tables: BTreeMap<usize, usize>,
+    pub rejected: BTreeSet<String>,
     pub sa1: BTreeSet<usize>,
     pub names: BTreeMap<usize, String>,
     pub comments: BTreeMap<usize, String>,
@@ -247,6 +260,26 @@ impl Review {
             match serde_json::from_value::<Decision>(v)
                 .with_context(|| format!("invalid decision {key}"))?
             {
+                Decision::Asset {
+                    address,
+                    length,
+                    format,
+                    params,
+                } => {
+                    let p = offset(addr(&address)?).context("unmapped asset")?;
+                    ensure!(
+                        length > 0
+                            && length <= cart.rom_bytes - p
+                            && (p + length <= cart.header().start || p >= cart.header().end),
+                        "asset out of range or overlaps header"
+                    );
+                    params.check(&format)?;
+                    out.assets.insert(key.clone(), (p, length, format, params));
+                }
+                Decision::Reject { asset } => {
+                    super::nav::assets::validate_key(&asset)?;
+                    out.rejected.insert(asset);
+                }
                 Decision::Entry { address, mode } => {
                     let p = loc(&address, 1)?;
                     if key.starts_with("sa1-") {
@@ -287,6 +320,7 @@ impl Review {
                         "expected 1..256 two or three byte pointers"
                     );
                     let p = loc(&address, count * width)?;
+                    out.tables.insert(p, width);
                     out.data.push((p, count * width, true));
                     let site_offset = loc(&site, 1)?;
                     transfer_site = Some(site_offset);

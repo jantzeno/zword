@@ -73,6 +73,7 @@ impl Inputs {
     }
 }
 pub(super) struct Discovery {
+    pub transfers: BTreeSet<super::hardware::Transfer>,
     pub inputs: std::collections::BTreeMap<usize, Inputs>,
     pub edges: BTreeSet<Edge>,
     pub cells: Vec<Cell>,
@@ -138,6 +139,7 @@ fn walk(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Result<Discovery>
     };
     cart.review.reserve(cart, rom, &mut cells)?;
     let mut edges = BTreeSet::new();
+    let mut transfers = BTreeSet::new();
     for &(src, dest) in &successors {
         let op = cpu::decode(&rom[src..], cells[src].state).unwrap();
         let kind = if op.is_call() {
@@ -230,6 +232,7 @@ fn walk(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Result<Discovery>
     {
         if budget == 0 {
             return Ok(Discovery {
+                transfers,
                 inputs,
                 cells,
                 edges,
@@ -333,7 +336,7 @@ fn walk(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Result<Discovery>
             .io
             .get(&0x2200)
             .is_none_or(|control| control & 0x20 != 0);
-        super::hardware::track(sa1, &mut edges, site, &mut facts, op, state);
+        super::hardware::track(sa1, &mut transfers, &mut edges, site, &mut facts, op, state);
         let mmc = facts.mmc;
         if sa1
             && !facts.sa1
@@ -557,6 +560,7 @@ fn walk(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Result<Discovery>
         }
     }
     Ok(Discovery {
+        transfers,
         inputs,
         cells,
         edges,

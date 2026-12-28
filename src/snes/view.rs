@@ -22,6 +22,8 @@ pub(crate) struct View {
     pub sa1: bool,
     pub rom: String,
     pub trace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture: Option<String>,
 }
 
 impl View {
@@ -35,6 +37,7 @@ impl View {
                 sa1: false,
                 rom: self.rom.clone(),
                 trace: self.trace.clone(),
+                capture: self.capture.clone(),
             },
         )?;
         Ok(format!("{:x}", Sha256::digest(bytes)))
@@ -56,6 +59,9 @@ pub(crate) fn read(path: &Path) -> Result<Option<View>> {
     ensure!(!(view.sa1 && view.superfx), "invalid processor selection");
     store::validate_binary_id(&view.rom)?;
     if let Some(id) = &view.trace {
+        store::validate_binary_id(id)?;
+    }
+    if let Some(id) = &view.capture {
         store::validate_binary_id(id)?;
     }
     Ok(Some(view))
