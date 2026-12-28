@@ -1,7 +1,9 @@
 """Local SNES replay. Never writes in the ROM or reference directories."""
 import argparse
+from collections import Counter
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -86,6 +88,25 @@ def listing(project, rom, size=32768):
     return starts
 
 
+def cartridges(root):
+    nested = root / 'ROMS'
+    folder = nested if nested.is_dir() and not nested.is_symlink() else root
+    def fail(error):
+        raise ValueError('cannot enumerate input directory') from error
+    for directory, subdirs, files in os.walk(folder, onerror=fail, followlinks=False):
+        for name in files:
+            path = Path(directory) / name
+            if path.suffix.lower() in ('.sfc', '.smc') and not path.is_symlink() and path.is_file():
+                yield path
+
+
+def hardware(header):
+    if header['map_mode'] == 0x23 and header['cartridge_type'] in (0x34, 0x35):
+        return 'SA-1'
+    if header['cartridge_type'] in (0x13, 0x14, 0x15, 0x1a):
+        return 'Super FX'
+    return {'lorom': 'LoROM', 'hirom': 'HiROM'}[header['mapper']]
+
 
 def check_graphics(run, path, project, summary):
     saved = run('snes-analyze', path)
@@ -143,8 +164,8 @@ def replay(cli, root, tmp, ref, save_trace):
                 check_graphics(run, path, project, summary)
             return starts, summary
 
-    roms = root / 'ROMS' if (root / 'ROMS').is_dir() else root
-    files = sorted(p for p in roms.iterdir() if p.is_file() and p.suffix.lower() in ('.sfc', '.smc'))
+    files = sorted(cartridges(root))
+    rebuilt, skipped = Counter(), Counter()
     require(files, 'no cartridge files found')
     if ref:
         selected, project = (p.resolve() for p in ref)
@@ -154,10 +175,17 @@ def replay(cli, root, tmp, ref, save_trace):
         info = run('inspect', path)
         require(info['kind'] == 'snes' and info['snes']['checksum_valid'],
                 f'input {number} failed header or checksum validation')
+        family = hardware(info['snes'])
+        if info['snes'].get('unsupported'):
+            require(family == 'SA-1', f'input {number} unexpectedly unsupported')
+            require(not ref or path != selected, 'reference input unsupported')
+            skipped[family] += 1
+            continue
         raw = path.read_bytes()
         offset = info['snes']['prefix_bytes']
         prefix, rom = raw[:offset], raw[offset:]
         static, summary = build(path, rom, prefix)
+        rebuilt[family] += 1
         digest = hashlib.sha256(rom).digest()
         boundaries = hashlib.sha256(json.dumps(static).encode()).digest()
         require(payloads.setdefault(digest, boundaries) == boundaries, 'copier boundary drift')
@@ -179,7 +207,9 @@ def replay(cli, root, tmp, ref, save_trace):
                     'save trace outside the input and reference directories')
             with save_trace.open('xb') as out:
                 out.write(trace.read_bytes())
-    print(len(files), 'input files rebuilt byte for byte')
+    for family in sorted(rebuilt.keys() | skipped.keys()):
+        print(f'{family}  {rebuilt[family]} rebuilt, {skipped[family]} expected unsupported')
+    print(sum(rebuilt.values()), 'input files rebuilt byte for byte')
 
 
 if __name__ == '__main__':

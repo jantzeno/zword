@@ -261,12 +261,17 @@ fn walk(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Result<Discovery>
                 "register_write",
             );
         }
-        let next = Work {
+        let (taken, compared) = facts.branch(op.name);
+        let loaded = facts.load_word(cart, rom, op, state);
+        let mut next = Work {
             pc: (pc & 0xff0000) | u32::from((pc as u16).wrapping_add(op.len as u16)),
             state: facts.step(pc, op, state),
             facts,
             caller,
         };
+        if let Some(n) = loaded {
+            next.facts.a = Value::Constant(n);
+        }
         if matches!(op.name, "rts" | "rtl") {
             if let Some(id) = caller {
                 let call = &calls[id];
@@ -325,13 +330,20 @@ fn walk(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Result<Discovery>
         } else if let Some(target) = op.target(pc) {
             if op.name == "per" {
                 edge(target, "data", "relative");
-            } else {
+            } else if taken != Some(false) {
                 targets.push(target);
             }
         }
-        if !op.ends_block() && !op.is_call() {
+        if !op.ends_block() && !op.is_call() && taken != Some(true) {
             edge(next.pc, "next", "sequential");
-            work.push(next.clone());
+            let mut fall = next.clone();
+            if op.name == "bcs" {
+                fall.facts.below(compared);
+            }
+            if op.name == "bcc" {
+                next.facts.below(compared);
+            }
+            work.push(fall);
         }
         for target in targets {
             let Some(dest) = cart.offset(target).filter(|i| !cart.header().contains(i)) else {
@@ -403,6 +415,10 @@ fn pointers(
             Value::Range { count, stride: 2 } => (bank | op.value, count),
             _ => return (None, vec![]),
         }
+    } else if width == 3
+        && let Some(dest) = facts.long_pointer(op.value as u16)
+    {
+        return (None, vec![dest]);
     } else if width == 2
         && let Some((addr, value)) = facts.store
         && u32::from(addr) == op.value

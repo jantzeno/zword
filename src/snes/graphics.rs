@@ -279,7 +279,10 @@ impl Registers {
                 }
             }
             0x60..=0x6f if m.alt == 3 => {} // CMP only updates flags.
-            0xd0..=0xde | 0xe0..=0xee => self.regs[n] = None,
+            0xd0..=0xde | 0xe0..=0xee => {
+                self.regs[n] =
+                    self.regs[n].map(|v| v.wrapping_add_signed(if op.code < 0xe0 { 1 } else { -1 }))
+            }
             0x03
             | 0x04
             | 0x40..=0x4b

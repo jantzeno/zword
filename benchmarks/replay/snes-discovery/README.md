@@ -12,8 +12,11 @@ cargo build --locked --bin zword
 python3 -B benchmarks/replay/snes-discovery/replay.py target/debug/zword /path/to/inputs
 ```
 
-Supply a directory of supported `.sfc` or `.smc` files, or a parent with a
-`ROMS` subdirectory. Filenames are arbitrary. The harness uses a temporary
+Supply a cartridge tree, a single hardware directory or a parent with a
+`ROMS` subdirectory. The harness searches recursively for `.sfc` and
+`.smc` files, ignoring symbolic links and unrelated files. Headers select
+the hardware family independently of directory names. Expected unsupported
+SA-1 cartridges are counted separately. Other unsupported inputs fail. The harness uses a temporary
 store and build directory. It reports aggregate results without filenames,
 titles, hashes or individual cartridge measurements.
 

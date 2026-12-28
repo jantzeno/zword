@@ -278,3 +278,50 @@ fn superfx_launch_mapping_and_conflicting_prefixes() {
     assert_eq!(d.cells[37].size, 0);
     assert_eq!(d.cells[36].issue, Some("ambiguous_gsu_prefix"));
 }
+
+#[test]
+fn only_the_bounded_dispatch_arm_proves_a_table() {
+    let mut b = [
+        0xc9, 2, 0xb0, 5, 0x0a, 0xaa, 0x7c, 10, 0x80, 0x60, 14, 0x80, 15, 0x80, 0x60, 0x60,
+    ];
+    let result = walk(&b);
+    assert!(result.cells[14].is_start() && result.cells[15].is_start());
+    assert!(
+        result.cells[10..14]
+            .iter()
+            .all(|c| c.pointer && !c.is_start())
+    );
+    b[2] = 0x90;
+    assert!(!walk(&b).cells[14].is_start());
+}
+
+#[test]
+fn long_indirect_requires_both_halves() {
+    let mut b = [
+        0x18, 0xfb, 0xc2, 0x20, 0xa9, 16, 0x80, 0x85, 0x20, 0xe2, 0x20, 0x64, 0x22, 0xdc, 0x20, 0,
+        0x60,
+    ];
+    assert!(walk(&b).cells[16].is_start());
+    b[12] = 0x23;
+    assert!(!walk(&b).cells[16].is_start());
+}
+
+#[test]
+fn a_known_word_survives_a_call_and_rules_out_an_impossible_branch() {
+    let result = walk(&[
+        0x18, 0xfb, 0xc2, 0x30, 0xa9, 7, 0, 0x8f, 0, 0x10, 0x7f, 0x20, 15, 0x80, 0x60, 0xaf, 0,
+        0x10, 0x7f, 0x1a, 0xc9, 8, 0, 0xd0, 1, 0x60, 0x60,
+    ]);
+    assert!(result.cells[14].is_start());
+    assert!(!result.cells[26].is_start());
+}
+
+#[test]
+fn xba_and_tcd_restore_direct_page_in_narrow_mode() {
+    let mut facts = super::facts::Facts::default();
+    let mut s = State::observed(false, 0x20);
+    for bytes in [&[0xa9, 0x12][..], &[0xeb], &[0xa9, 0x34], &[0x5b]] {
+        s = facts.step(0x8000, cpu::decode(bytes, s).unwrap(), s);
+    }
+    assert_eq!(facts.dp, Some(0x1234));
+}

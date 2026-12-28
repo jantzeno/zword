@@ -36,6 +36,7 @@ enum Saved {
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub(super) struct Facts {
     pub a: Value,
+    b: Option<u8>,
     pub x: Value,
     pub y: Value,
     pub dp: Option<u16>,
@@ -43,6 +44,9 @@ pub(super) struct Facts {
     pub pbr: Option<u8>,
     pub r15_low: Option<u8>,
     pub store: Option<(u16, Value)>,
+    ram: Vec<(u32, u16)>,
+    high: Option<(u16, u8)>,
+    comparison: Option<(&'static str, u16)>,
     stack: Vec<Saved>,
     damaged: bool,
 }
@@ -62,6 +66,9 @@ impl Facts {
         let old = self.clone();
         if self.a != other.a {
             self.a = Value::Unknown;
+        }
+        if self.b != other.b {
+            self.b = None;
         }
         if self.x != other.x {
             self.x = Value::Unknown;
@@ -83,6 +90,13 @@ impl Facts {
         }
         if self.store != other.store {
             self.store = None;
+        }
+        self.ram.retain(|entry| other.ram.contains(entry));
+        if self.high != other.high {
+            self.high = None;
+        }
+        if self.comparison != other.comparison {
+            self.comparison = None;
         }
         if self.stack != other.stack {
             if self.stack.len() == other.stack.len()
@@ -118,6 +132,7 @@ impl Facts {
         self.stack.clear();
         self.damaged = false;
         self.store = None;
+        self.high = None;
     }
 
     pub fn resume(&mut self, caller: &Self, extra_bank: Option<u8>) {
@@ -127,6 +142,7 @@ impl Facts {
             self.push(Value::Constant(bank.into()), Some(true));
         }
         self.store = None;
+        self.high = None;
     }
 
     fn push(&mut self, value: Value, byte: Option<bool>) {
@@ -177,6 +193,84 @@ impl Facts {
         }
     }
 
+    pub fn long_pointer(&self, addr: u16) -> Option<u32> {
+        let (p, lo) = self.store?;
+        let (q, bank) = self.high?;
+        (p == addr && q == p + 2).then_some(u32::from(bank) << 16 | u32::from(lo.number()?))
+    }
+    // Carry after a comparison bounds only the unsigned less-than arm.
+    // Only retain a few proven words outside stack and low-RAM mirrors.
+    fn write_ram(&mut self, addr: Option<u32>, word: Option<u16>) {
+        let Some(addr) = addr else {
+            self.ram.clear();
+            return;
+        };
+        if addr & 0x400000 == 0 && matches!(addr as u16, 0x2180 | 0x420b | 0x420c) {
+            self.ram.clear();
+            return;
+        }
+        self.ram.retain(|(key, _)| key.abs_diff(addr) > 1);
+        if let Some(n) = word
+            && (0x7f0000..0x7fffff).contains(&addr)
+        {
+            if self.ram.len() >= 8 {
+                self.ram.remove(0);
+            }
+            self.ram.push((addr, n));
+        }
+    }
+
+    pub fn load_word(
+        &self,
+        cart: &super::Cartridge,
+        rom: &[u8],
+        op: Op,
+        state: State,
+    ) -> Option<u16> {
+        if op.name != "lda" || state.m != Some(false) {
+            return None;
+        }
+        let address = self.address(op)?;
+        if let Some((_, v)) = self.ram.iter().find(|(p, _)| *p == address) {
+            return Some(*v);
+        }
+        let pos = cart.offset(address)?;
+        if pos % cart.bank_size() + 2 > cart.bank_size() || cart.header().contains(&pos) {
+            return None;
+        }
+        Some(u16::from_le_bytes([rom[pos], rom[pos + 1]]))
+    }
+
+    pub fn branch(&self, name: &str) -> (Option<bool>, Option<(&'static str, u8)>) {
+        let Some((reg, n)) = self.comparison else {
+            return (None, None);
+        };
+        let v = match reg {
+            "cmp" => self.a,
+            "cpx" => self.x,
+            _ => self.y,
+        };
+        let taken = v.number().and_then(|v| match name {
+            "bcc" => Some(v < n),
+            "bcs" => Some(v >= n),
+            "beq" => Some(v == n),
+            "bne" => Some(v != n),
+            _ => None,
+        });
+        (taken, (1..=128).contains(&n).then_some((reg, n as u8)))
+    }
+    pub fn below(&mut self, bound: Option<(&'static str, u8)>) {
+        if let Some((reg, count)) = bound {
+            let v = match reg {
+                "cmp" => &mut self.a,
+                "cpx" => &mut self.x,
+                _ => &mut self.y,
+            };
+            if *v == Value::Unknown {
+                *v = Value::Range { count, stride: 1 };
+            }
+        }
+    }
     pub fn step(&mut self, pc: u32, op: Op, state: State) -> State {
         use Value::*;
         let mut next = state.after(op);
@@ -188,6 +282,10 @@ impl Facts {
         let byte = state.m;
         let index = state.x;
         let mask = if byte == Some(true) { 255 } else { 65535 };
+        self.comparison = match (op.name, immediate) {
+            ("cmp" | "cpx" | "cpy", Constant(n)) => Some((op.name, n)),
+            _ => None,
+        };
         match op.name {
             "php" => self.stack.push(Saved::Status(state)),
             "plp" => match self.stack.pop() {
@@ -226,20 +324,55 @@ impl Facts {
             }
             "ldx" => self.x = immediate,
             "ldy" => self.y = immediate,
-            "tsx" | "dex" | "inx" => self.x = Unknown,
-            "dey" | "iny" => self.y = Unknown,
+            "tsx" => self.x = Unknown,
+            "dex" | "inx" | "dey" | "iny" => {
+                let v = if matches!(op.name, "dex" | "inx") {
+                    &mut self.x
+                } else {
+                    &mut self.y
+                };
+                *v = match (v.number(), index) {
+                    (Some(n), Some(small)) => Constant(
+                        n.wrapping_add_signed(if op.name.starts_with('i') { 1 } else { -1 })
+                            & if small { 255 } else { 65535 },
+                    ),
+                    _ => Unknown,
+                };
+            }
             "tax" => self.x = if byte == index { self.a } else { Unknown },
             "tay" => self.y = if byte == index { self.a } else { Unknown },
             "txa" => self.a = if byte == index { self.x } else { Unknown },
             "tya" => self.a = if byte == index { self.y } else { Unknown },
             "txy" => self.y = self.x,
             "tyx" => self.x = self.y,
-            "tcd" => self.dp = self.a.number().filter(|_| byte == Some(false)),
+            "tcd" => {
+                self.dp = match byte {
+                    Some(false) => self.a.number(),
+                    Some(true) => self
+                        .a
+                        .number()
+                        .zip(self.b)
+                        .map(|(a, b)| a & 255 | u16::from(b) << 8),
+                    None => None,
+                }
+            }
+            "xba" if byte == Some(true) => {
+                let b = self.b;
+                self.b = self.a.number().map(|a| a as u8);
+                self.a = b.map_or(Unknown, |v| Constant(v.into()));
+            }
+            "xba" if byte == Some(false) => {
+                self.a = self
+                    .a
+                    .number()
+                    .map_or(Unknown, |n| Constant(n.swap_bytes()))
+            }
+
             "tdc" | "tsc" | "xba" | "adc" | "sbc" | "ora" | "eor" => self.a = Unknown,
             "and" => {
                 self.a = match (self.a, immediate) {
                     (Constant(v), Constant(n)) => Constant(v & n),
-                    (_, Constant(n)) if n < 32 && (n + 1).is_power_of_two() => Range {
+                    (_, Constant(n)) if n < 128 && (n + 1).is_power_of_two() => Range {
                         count: (n + 1) as u8,
                         stride: 1,
                     },
@@ -253,7 +386,12 @@ impl Facts {
                     _ => Unknown,
                 }
             }
-            "lsr" | "ror" | "rol" | "inc" | "dec" if op.addr == Addr::Acc => self.a = Unknown,
+            "inc" | "dec" if op.addr == Addr::Acc => {
+                self.a = self.a.number().map_or(Unknown, |v| {
+                    Constant(v.wrapping_add_signed(if op.name == "inc" { 1 } else { -1 }) & mask)
+                })
+            }
+            "lsr" | "ror" | "rol" if op.addr == Addr::Acc => self.a = Unknown,
             "sta" | "stx" | "sty" | "stz" => {
                 let (v, width) = match op.name {
                     "sta" => (self.a, byte),
@@ -261,10 +399,25 @@ impl Facts {
                     "sty" => (self.y, index),
                     _ => (Constant(0), byte),
                 };
-                self.store = self
-                    .address(op)
-                    .filter(|&a| a < 0x2000 && width == Some(false))
-                    .map(|a| (a as u16, v));
+                self.write_ram(
+                    self.address(op),
+                    v.number().filter(|_| width == Some(false)),
+                );
+                let address = self.address(op).filter(|&a| a < 0x2000).map(|a| a as u16);
+                match (address, width) {
+                    (Some(a @ 0..=0x1ffe), Some(false)) => {
+                        self.store = Some((a, v));
+                        self.high = self.high.filter(|(h, _)| *h == a + 2);
+                    }
+                    (Some(a), Some(true)) => {
+                        self.store = self.store.filter(|(p, _)| a == *p + 2);
+                        self.high = v.number().map(|n| (a, n as u8));
+                    }
+                    _ => {
+                        self.store = None;
+                        self.high = None;
+                    }
+                }
                 if op.addr == Addr::Stack {
                     self.invalidate();
                 }
@@ -275,16 +428,42 @@ impl Facts {
                 self.y = Unknown;
                 let dest = op.value as u8;
                 self.db = Some(dest);
+                self.ram.clear();
                 self.store = None;
+                self.high = None;
                 if dest == 0x7e || dest & 0x7f < 0x40 {
                     self.invalidate();
                 }
             }
-            "tsb" | "trb" | "asl" | "lsr" | "ror" | "rol" | "inc" | "dec" => self.store = None,
+            "tsb" | "trb" | "asl" | "lsr" | "ror" | "rol" | "inc" | "dec" => {
+                self.ram.clear();
+                self.store = None;
+                self.high = None;
+            }
             _ => {}
         }
+        if matches!(op.name, "tdc" | "tsc" | "mvn" | "mvp") {
+            self.b = None;
+        }
         if next.m != byte {
-            self.a = Unknown;
+            match (byte, next.m) {
+                (Some(false), Some(true)) => {
+                    self.b = self.a.number().map(|v| (v >> 8) as u8);
+                    self.a = self.a.number().map_or(Unknown, |v| Constant(v & 255));
+                }
+                (Some(true), Some(false)) => {
+                    self.a = self
+                        .a
+                        .number()
+                        .zip(self.b)
+                        .map_or(Unknown, |(v, b)| Constant(v & 255 | u16::from(b) << 8));
+                    self.b = None;
+                }
+                _ => {
+                    self.a = Unknown;
+                    self.b = None;
+                }
+            }
         }
         if next.x != index {
             self.x = Unknown;
