@@ -616,7 +616,13 @@ fn walk(
         let mut edge = |target, kind, evidence| {
             edges.insert(Edge {
                 source: site,
-                target: if kind == "candidate" {
+                target: if kind == "candidate"
+                    || matches!(
+                        evidence,
+                        "ram_write" | "pointer_column" | "indexed_table" | "block_copy"
+                    )
+                    || kind == "data" && evidence == "pointer"
+                {
                     target
                 } else {
                     cart.project(target, mmc)
@@ -648,16 +654,22 @@ fn walk(
         } else {
             taken
         };
-        let loaded = facts.load(cart, rom, op, state);
+        let mut loaded = facts.load(cart, rom, op, state);
         facts.steps = facts.steps.saturating_add(1);
         let block = block_copy(cart, site, op, state, &facts);
         if let Some(r) = indexed(cart, site, op, state, &facts) {
             edge(cart.canonical(r.offset), "data", "indexed_table");
+            if r.kind == "table" && r.width == 2 && matches!(op.name, "lda" | "ldx" | "ldy") {
+                loaded = Some(Value::Table {
+                    offset: r.offset,
+                    count: (r.length / 2) as u8,
+                });
+            }
             ranges.insert(r);
         }
         let mut next = Work {
             pc: (pc & 0xff0000) | u32::from((pc as u16).wrapping_add(op.len as u16)),
-            state: facts.interpret(pc, op, state, loaded),
+            state: facts.interpret(pc, site, op, state, loaded),
             facts,
             caller,
         };
@@ -667,6 +679,7 @@ fn walk(
             ranges.insert(r);
         }
         let returning = matches!(op.name, "rts" | "rtl");
+        let dispatch = next.facts.dispatch();
         let pushed = if returning {
             next.facts.stack_target(pc, op.name == "rtl")
         } else {
@@ -676,6 +689,29 @@ fn walk(
             && let Some(id) = caller
         {
             calls[id].linear = false;
+        }
+        if let (Some(resume), Some((source, target, expected))) = (pushed, dispatch)
+            && resume == expected
+            && cart.offset(cart.project(resume, mmc)).is_some_and(|q| {
+                !cart.header().contains(&q) && !cells[q].pointer && cells[q].size != Cell::OPERAND
+            })
+        {
+            edge(resume, "return", "stack");
+            edges.insert(Edge {
+                source,
+                target,
+                kind: "call",
+                evidence: "stack_call",
+            });
+            edges.insert(Edge {
+                source,
+                target: cart.project(resume, mmc),
+                kind: "resume",
+                evidence: "stack",
+            });
+            next.pc = resume;
+            schedule(next);
+            continue;
         }
         if returning && (pushed.is_none() || next.facts.pulled_link) {
             if let Some(id) = caller {
@@ -718,6 +754,13 @@ fn walk(
         }
         let indirect = matches!(op.addr, Addr::PointerX | Addr::Pointer | Addr::PointerLong);
         let mut targets = Vec::new();
+        if indirect && op.addr != Addr::PointerX {
+            for i in 0..if op.addr == Addr::PointerLong { 3 } else { 2 } {
+                if let Some(writer) = next.facts.writer(op.value + i) {
+                    edge(writer, "pointer_source", "ram_write");
+                }
+            }
+        }
         let reviewed = cart.review.targets.get(&pos).filter(|_| indirect);
         if let Some(dest) = pushed {
             targets.push(dest);
@@ -738,6 +781,7 @@ fn walk(
                 let mut entries = Vec::new();
                 if let Some(cols) = cols {
                     for &p in &cols {
+                        edge(cart.canonical(p), "data", "pointer_column");
                         cells[p].label = true;
                         for c in &mut cells[p..p + count] {
                             c.pointer = true;
@@ -761,25 +805,22 @@ fn walk(
             } else {
                 pointers(cart, rom, pc, op, &next.facts)
             };
-            if let Some((base, n)) = slot {
-                edge(base, "data", "pointer");
-                if let Some(p) = cart.offset(cart.project(base, mmc))
-                    && p % cart.bank_size() + n <= cart.bank_size()
-                {
-                    ranges.insert(Range {
-                        site,
-                        offset: p,
-                        length: n,
-                        width: if op.addr == Addr::PointerLong { 3 } else { 2 },
-                        kind: "pointers",
-                        target: None,
-                        sa1: next.facts.sa1,
-                    });
-                    for c in &mut cells[p..p + n] {
-                        c.pointer = true;
-                    }
-                    cells[p].label = true;
+            if let Some((p, n)) = slot {
+                edge(cart.canonical(p), "data", "pointer");
+
+                ranges.insert(Range {
+                    site,
+                    offset: p,
+                    length: n,
+                    width: if op.addr == Addr::PointerLong { 3 } else { 2 },
+                    kind: "pointers",
+                    target: None,
+                    sa1: next.facts.sa1,
+                });
+                for c in &mut cells[p..p + n] {
+                    c.pointer = true;
                 }
+                cells[p].label = true;
             }
             targets = entries;
             if targets.is_empty() {
@@ -829,6 +870,11 @@ fn walk(
             cells[dest].label = true;
             let mut incoming = next.clone();
             incoming.pc = target;
+            if indirect && !op.is_call() {
+                incoming
+                    .facts
+                    .mark_dispatch(site, cart.project(target, mmc), next.pc);
+            }
             // Revisit a dispatch loop only while a selector or a RAM fact changes.
             if matches!(op.addr, Addr::Rel | Addr::Rel16)
                 && target < pc
@@ -940,61 +986,59 @@ fn pointers(
     pc: u32,
     op: Op,
     facts: &Facts,
-) -> (Option<(u32, usize)>, Vec<u32>) {
+) -> (Option<(usize, usize)>, Vec<u32>) {
     let bank = pc & 0xff0000;
     let width = if op.addr == Addr::PointerLong { 3 } else { 2 };
-    let (base, count) = if op.addr == Addr::PointerX {
+    let (addr, count) = if op.addr == Addr::PointerX {
         match facts.x {
             Value::Constant(n) => (bank | (op.value as u16).wrapping_add(n) as u32, 1),
-            Value::Range { count, stride: 2 } => (bank | op.value, count),
-            _ => return (None, vec![]),
-        }
-    } else if width == 3
-        && let Some(dest) = facts.long_pointer(op.value as u16)
-    {
-        return (None, vec![dest]);
-    } else if width == 2
-        && let Some(n) = facts.pointer(op.value as u16)
-    {
-        return (None, vec![bank | u32::from(n)]);
-    } else if width == 2
-        && let Some((addr, value)) = facts.store
-        && u32::from(addr) == op.value
-    {
-        match value {
-            Value::Constant(n) => return (None, vec![bank | u32::from(n)]),
-            Value::Table { base, count } => (base, count),
+            Value::Range {
+                start,
+                count,
+                stride: 2,
+            } => (bank | (op.value as u16).wrapping_add(start) as u32, count),
             _ => return (None, vec![]),
         }
     } else {
         (op.value, 1)
     };
-    let bytes = width * usize::from(count);
-    let Some(p) = mapped(cart, facts, base, bytes) else {
-        return (None, vec![]);
+    if count == 1
+        && let Some(low) = facts.ram_value(addr, false)
+    {
+        let high = if width == 3 {
+            let Some(b) = facts.ram_value(addr + 2, true) else {
+                return (None, vec![]);
+            };
+            u32::from(b) << 16
+        } else {
+            bank
+        };
+        return (None, vec![high | u32::from(low)]);
+    }
+    let (p, n) = if count == 1
+        && width == 2
+        && let Some(Value::Table { offset, count }) = facts.symbolic(addr, false)
+    {
+        (offset, 2 * usize::from(count))
+    } else {
+        let bytes = width * usize::from(count);
+        let Some(p) = mapped(cart, facts, addr, bytes) else {
+            return (None, vec![]);
+        };
+        (p, bytes)
     };
-    let targets = rom[p..p + bytes]
+    let targets = rom[p..p + n]
         .chunks_exact(width)
         .map(|b| {
-            let pb = if width == 2 {
-                bank
-            } else {
+            let pb = if width == 3 {
                 u32::from(b[2]) << 16
+            } else {
+                bank
             };
             pb | u32::from(u16::from_le_bytes([b[0], b[1]]))
         })
         .collect();
-    (
-        Some((
-            if facts.copied(base, bytes).is_some() {
-                cart.canonical(p)
-            } else {
-                base
-            },
-            bytes,
-        )),
-        targets,
-    )
+    (Some((p, n)), targets)
 }
 
 // Only a contiguous mapping can back one stored range.
@@ -1062,7 +1106,12 @@ fn indexed(cart: &Cartridge, site: u32, op: Op, s: State, f: &Facts) -> Option<R
         Addr::FarX => (op.value, f.x),
         _ => return None,
     };
-    let Value::Range { count, stride } = index else {
+    let Value::Range {
+        start,
+        count,
+        stride,
+    } = index
+    else {
         return None;
     };
     let stride = usize::from(stride);
@@ -1073,7 +1122,7 @@ fn indexed(cart: &Cartridge, site: u32, op: Op, s: State, f: &Facts) -> Option<R
     let length = usize::from(count - 1) * stride + width;
     Some(Range {
         site,
-        offset: mapped(cart, f, base, length)?,
+        offset: mapped(cart, f, base + u32::from(start), length)?,
         length,
         width: stride,
         kind: if width == stride {

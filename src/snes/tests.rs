@@ -679,3 +679,71 @@ fn stack_register_roundtrips_preserve_only_proven_status() {
     ];
     assert_eq!(walk(&b).cells[17].size, 2);
 }
+
+#[test]
+fn bounded_selector_and_table_survive_independent_writes_and_calls() {
+    let mut b = vec![
+        0x18, 0xfb, 0xc2, 0x30, 0x29, 1, 0, 0x0a, 0x18, 0x69, 2, 0, 0x85, 0x06, 0xa6, 6, 0xe8,
+        0xca, 0xbd, 0x3e, 0x80, 0x85, 8, 0x20, 0x30, 0x80, 0x6c, 8, 0,
+    ];
+    b.resize(48, 0);
+    b.extend([0x64, 0x10, 0x60]);
+    b.resize(64, 0);
+    b.extend([68, 0x80, 69, 0x80, 0x60, 0x60]);
+    let d = walk(&b);
+    assert!(d.cells[68].is_start() && d.cells[69].is_start());
+    assert!(
+        d.edges
+            .iter()
+            .any(|e| e.kind == "pointer_source" && e.source == 0x801a && e.target == 0x8015)
+    );
+    assert!(
+        d.edges
+            .iter()
+            .any(|e| e.evidence == "pointer" && e.kind == "data" && e.target == 0x8040)
+    );
+    b[49] = 9;
+    assert!(!walk(&b).cells[68].is_start());
+    b[49] = 0x10;
+    b[10] = 0xff;
+    b[11] = 0xff;
+    assert!(!walk(&b).cells[68].is_start());
+}
+
+#[test]
+fn constructed_calls_require_the_matching_return() {
+    // PEA continuation-1, JMP through a ROM word, RTS.
+    let mut b = [0xf4, 5, 0x80, 0x6c, 7, 0x80, 0x60, 9, 0x80, 0x60];
+    let d = walk(&b);
+    assert!(d.edges.iter().any(|e| e.kind == "call"
+        && e.evidence == "stack_call"
+        && e.source == 0x8003
+        && e.target == 0x8009));
+    assert!(
+        d.edges
+            .iter()
+            .any(|e| e.kind == "resume" && e.source == 0x8003 && e.target == 0x8006)
+    );
+    b[9] = 0xdb;
+    let d = walk(&b);
+    assert!(!d.cells[6].is_start() && !d.edges.iter().any(|e| e.kind == "call"));
+    b[9] = 0x60;
+    b[1] = 8;
+    assert!(!walk(&b).edges.iter().any(|e| e.kind == "call"));
+}
+
+#[test]
+fn pointer_joins_keep_only_agreeing_values_and_writers() {
+    let mut a = super::facts::Facts::reset();
+    let mut b = a.clone();
+    let state = State::observed(false, 0);
+    for (f, n) in [(&mut a, 1), (&mut b, 2)] {
+        f.step(0x8000, cpu::decode(&[0xa9, n, 0x80], state).unwrap(), state);
+        f.step(0x8003, cpu::decode(&[0x85, 8], state).unwrap(), state);
+    }
+    a.join(&b);
+    assert_eq!(a.writer(8), Some(0x8003));
+    assert_eq!(a.ram_value(8, false), None);
+    a.step(0x8005, cpu::decode(&[0x9d, 0, 0], state).unwrap(), state);
+    assert!(a.writer(8).is_none());
+}

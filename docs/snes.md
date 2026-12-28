@@ -550,8 +550,16 @@ ROM-backed copies. It keeps up to 32 known RAM bytes and 16 copy spans
 per path. Writes invalidate overlapping evidence. Unknown reads stay
 unknown. The walk follows bounded X and Y selectors and split pointer tables
 when consecutive loads and stores establish the low, high and optional
-bank bytes. A known address pushed onto the stack can prove a computed
-return destination. An adjusted return address can skip inline data.
+bank bytes. Within the same RAM budget, a stored selector or table
+address survives independent writes and balanced calls. A partial
+overwrite invalidates a symbolic word. At joins the value and the
+writing instruction must each agree to retain that fact. Index changes
+preserve a proven range only when the result fits the register.
+
+A known address pushed onto the stack can prove a computed return
+destination. A jump through a pointer can act as a call when the
+callee consumes that pushed return frame and resumes immediately after
+the jump. An unmatched push alone does not establish a call. An adjusted return address can skip inline data.
 Loops with changing selectors or RAM can take up to 32 extra paths
 and 4,096 additional steps per walk. The per-path write budget is 64 KiB.
 Call depth is limited to 32 with up to 64 contexts for a given call site,
