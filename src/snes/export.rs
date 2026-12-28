@@ -190,13 +190,17 @@ pub fn export(
         out.flush()?;
     }
     main.flush()?;
+    let candidates = discovery.edges.iter().filter(|e| e.kind == "candidate");
     let summary = json!({
+        "unresolved_transfers":candidates.clone().count(),
+        "observed_successors":discovery.edges.iter().filter(|e|e.evidence=="observed").count(),
         "binary_id":target.binary_id,"snes":report,"banks":banks,
         "instructions":instructions,"observed_starts":observed,"observed_states":states,
         "byte_counts":counts,"limit_reached":discovery.limited,"issue_count":issue_count,
         "status":if discovery.limited || issue_count!=0 || counts.contains_key("unclassified") {"partial"} else {"complete"},
     });
     let mut analysis = summary.clone();
+    analysis["candidates"] = json!(candidates.take(4096).collect::<Vec<_>>());
     analysis["issues"] = Value::Array(issues);
     write("analysis.json", &serde_json::to_vec_pretty(&analysis)?)?;
     write("src/linkfile", b"[objects]\ngame.o\n")?;

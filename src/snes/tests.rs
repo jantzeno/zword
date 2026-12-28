@@ -128,3 +128,55 @@ fn shared_callee_returns_to_each_caller() {
     let result = super::discovery::discover(&cart, &bytes, None).unwrap();
     assert!(result.cells[6].is_start());
 }
+
+fn walk(code: &[u8]) -> super::discovery::Discovery {
+    let mut bytes = rom(1);
+    bytes[..code.len()].copy_from_slice(code);
+    let cart = probe(&mut Cursor::new(&bytes), BANK as u64)
+        .unwrap()
+        .unwrap();
+    super::discovery::discover(&cart, &bytes, None).unwrap()
+}
+
+#[test]
+fn nested_status_and_same_bank_short_return() {
+    let code = [
+        0x18, 0xfb, 0xc2, 0x30, 0x22, 12, 0x80, 0, 0xa9, 1, 2, 0x60, 0x08, 0xe2, 0x30, 0x20, 20,
+        0x80, 0x28, 0x60, 0x08, 0xc2, 0x30, 0x28, 0x60,
+    ];
+    assert_eq!(walk(&code).cells[8].size, 3);
+    let mut other = code;
+    other[7] = 1;
+    assert_eq!(walk(&other).cells[8].size, 0);
+    other[7] = 0;
+    other[18] = 0xea;
+    assert_eq!(walk(&other).cells[8].size, 0);
+}
+
+#[test]
+fn indirect_targets_require_a_backed_or_established_pointer() {
+    assert!(walk(&[0x6c, 3, 0x80, 5, 0x80, 0x60]).cells[5].is_start());
+    let result = walk(&[
+        0x18, 0xfb, 0xc2, 0x30, 0xa9, 12, 0x80, 0x85, 0x20, 0x6c, 0x20, 0, 0x60,
+    ]);
+    assert!(result.cells[12].is_start());
+    let result = walk(&[
+        0x18, 0xfb, 0xc2, 0x30, 0xad, 0, 0, 0x29, 1, 0, 0x0a, 0xaa, 0x7c, 15, 0x80, 19, 0x80, 20,
+        0x80, 0x60, 0x60,
+    ]);
+    assert!(
+        result.cells[15..19]
+            .iter()
+            .all(|c| c.pointer && c.size == 0)
+    );
+    assert!(result.cells[19].is_start() && result.cells[20].is_start());
+    assert_eq!(walk(&[0x7c, 3, 0x80, 5, 0x80, 0xea]).cells[5].size, 0);
+}
+
+#[test]
+fn two_byte_pulls_consume_one_word() {
+    let result = walk(&[
+        0x18, 0xfb, 0xc2, 0x30, 0x20, 8, 0x80, 0x60, 0xa9, 0x7f, 0x7f, 0x48, 0xab, 0xab, 0x60,
+    ]);
+    assert!(result.cells[7].is_start());
+}

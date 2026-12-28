@@ -4,9 +4,9 @@ use anyhow::{Result, bail, ensure};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct State {
-    e: Option<bool>,
-    m: Option<bool>,
-    x: Option<bool>,
+    pub(super) e: Option<bool>,
+    pub(super) m: Option<bool>,
+    pub(super) x: Option<bool>,
     c: Option<bool>,
 }
 

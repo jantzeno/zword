@@ -69,7 +69,12 @@ For a prefixed input, Make builds the payload as `game.sfc` and prepends
 `src/copier.bin` to produce `game.smc`. The symbol file is `game.sym`.
 
 Discovery starts at valid vectors and follows direct calls and branches.
-A caller resumes on a matching return. Indirect dispatch, nonstandard
+A caller resumes on a matching return. The walk tracks balanced status
+saves, register constants, direct page, data bank, and bounded word tables.
+A same-bank short return after a long call leaves a saved bank byte.
+`analysis.json` lists up to 4,096 unresolved transfers under `candidates`.
+Source and target are CPU addresses. A `pointer_location` identifies the
+operand location, which may be in RAM. It does not assert a destination. Indirect dispatch, nonstandard
 return sequences and ambiguous widths can leave large regions undiscovered.
 The walk limits call depth to 32 and uses the discovery candidate budget.
 A known indirect operand may identify a pointer location without proving
@@ -85,7 +90,7 @@ the input exactly. SNES pseudocode and sweeps are unsupported.
 zword snes-export game.sfc --output observed --trace states.tsv
 ```
 
-Use a tab-separated file up to 32 MiB with these exact column names.
+Use a tab-separated file up to 32 MiB with these columns.
 Values below illustrate the format for an opcode at payload offset zero.
 
 ```text
@@ -93,7 +98,12 @@ offset	opcode	status_mx	emulation
 000000	78	30	1
 ```
 
-All fields are hexadecimal. `status_mx` contains only the M and X flags
+An optional fifth column, `next_offset`, gives a witnessed successor's
+headerless hexadecimal offset or `-` for no observation. Both endpoints
+must occur as instructions in this file. Repeat a row to supply multiple
+successors. Row order carries no information about execution order.
+
+All numeric fields are hexadecimal. `status_mx` contains only the M and X flags
 (mask `30`), and `emulation` is 0 or 1. Blank lines and lines beginning
 with `#` are ignored. Each observation must match the ROM opcode and fit
 within a bank. Multiple modes at one offset must agree on length.

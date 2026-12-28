@@ -115,10 +115,19 @@ fn snes_traces_and_safe_export() {
         assert!(export().is_err(), "{row}");
         assert!(!out.exists());
     }
-    fs::write(&trace, format!("{header}C\tA9\t00\t0\nC\tA9\t10\t0\n")).unwrap();
+    let extended = "offset\topcode\tstatus_mx\temulation\tnext_offset\n";
+    fs::write(&trace, format!("{extended}9\tDC\t00\t0\tC\n")).unwrap();
+    assert!(export().is_err());
+    assert!(!out.exists());
+    fs::write(
+        &trace,
+        format!("{extended}C\tA9\t00\t0\t-\nC\tA9\t10\t0\t-\n9\tDC\t00\t0\tC\n"),
+    )
+    .unwrap();
     let summary = export().unwrap();
-    assert_eq!(summary["observed_states"], 2);
-    assert_eq!(summary["observed_starts"], 1);
+    assert_eq!(summary["observed_states"], 3);
+    assert_eq!(summary["observed_successors"], 1);
+    assert_eq!(summary["observed_starts"], 2);
     let listing = fs::read_to_string(out.join("src/bank0.asm")).unwrap();
     assert!(listing.contains("lda #$1234.w"));
     assert!(listing.contains(".db $EA, $EA, $EA, $EA"));

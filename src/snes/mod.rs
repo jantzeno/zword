@@ -8,6 +8,7 @@ use serde::Serialize;
 pub(crate) mod cpu;
 mod discovery;
 mod export;
+mod facts;
 mod mapping;
 mod trace;
 

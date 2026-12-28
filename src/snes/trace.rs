@@ -6,9 +6,13 @@ use super::{
     discovery::Cell,
 };
 use anyhow::{Context, Result, ensure};
-use std::{fs::File, io::Read, path::Path};
+use std::{collections::BTreeSet, fs::File, io::Read, path::Path};
 
-pub(super) fn apply(path: &Path, rom: &[u8], cells: &mut [Cell]) -> Result<()> {
+pub(super) fn apply(
+    path: &Path,
+    rom: &[u8],
+    cells: &mut [Cell],
+) -> Result<BTreeSet<(usize, usize)>> {
     const LIMIT: u64 = 32 * 1024 * 1024;
     let mut text = String::new();
     File::open(path)?
@@ -20,8 +24,11 @@ pub(super) fn apply(path: &Path, rom: &[u8], cells: &mut [Cell]) -> Result<()> {
         .enumerate()
         .filter(|(_, s)| !s.starts_with('#') && !s.is_empty());
     let (_, header) = rows.next().context("empty SNES trace")?;
+    let mut edges = BTreeSet::new();
+    let successors = header.ends_with("\tnext_offset");
     ensure!(
-        header == "offset\topcode\tstatus_mx\temulation",
+        header.strip_suffix("\tnext_offset").unwrap_or(header)
+            == "offset\topcode\tstatus_mx\temulation",
         "expected TSV columns offset, opcode, status_mx, emulation"
     );
     for (i, line) in rows {
@@ -32,6 +39,13 @@ pub(super) fn apply(path: &Path, rom: &[u8], cells: &mut [Cell]) -> Result<()> {
                 .with_context(|| format!("invalid trace field on line {}", i + 1))
         };
         let (pos, opcode, mx, e) = (number()?, number()?, number()?, number()?);
+        if successors {
+            let next = cols.next().context("missing next_offset")?;
+            if next != "-" {
+                let dest = usize::from_str_radix(next, 16).context("invalid next_offset")?;
+                edges.insert((pos, dest));
+            }
+        }
         ensure!(
             cols.next().is_none() && mx & !0x30 == 0 && e <= 1,
             "invalid trace state on line {}",
@@ -72,5 +86,11 @@ pub(super) fn apply(path: &Path, rom: &[u8], cells: &mut [Cell]) -> Result<()> {
             }
         }
     }
-    Ok(())
+    for &(_, dest) in &edges {
+        ensure!(
+            cells.get(dest).is_some_and(|c| c.observed != 0),
+            "unobserved next_offset {dest:#x}"
+        );
+    }
+    Ok(edges)
 }

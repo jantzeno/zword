@@ -2,12 +2,16 @@
 //! address to find inline data, so never assume a call falls through.
 use super::{
     BANK, Cartridge, HEADER,
-    cpu::{self, Addr, State},
+    cpu::{self, Addr, Op, State},
+    facts::{Facts, Value},
     mapping::canonical,
     trace,
 };
 use anyhow::Result;
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{BTreeSet, HashMap},
+    path::Path,
+};
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Cell {
@@ -27,15 +31,25 @@ impl Cell {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd, serde::Serialize)]
+pub(super) struct Edge {
+    pub source: u32,
+    pub target: u32,
+    pub kind: &'static str,
+    pub evidence: &'static str,
+}
+
 pub(super) struct Discovery {
+    pub edges: BTreeSet<Edge>,
     pub cells: Vec<Cell>,
     pub limited: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Work {
     pc: u32,
     state: State,
+    facts: Facts,
     // Index of the call whose matching return would resume the caller.
     caller: Option<usize>,
 }
@@ -64,8 +78,32 @@ fn conflict(cells: &mut [Cell], pos: usize) {
 
 pub(super) fn discover(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Result<Discovery> {
     let mut cells = vec![Cell::default(); rom.len()];
-    if let Some(path) = trace {
-        trace::apply(path, rom, &mut cells)?;
+    let successors = if let Some(path) = trace {
+        trace::apply(path, rom, &mut cells)?
+    } else {
+        BTreeSet::new()
+    };
+    let mut edges = BTreeSet::new();
+    for &(src, dest) in &successors {
+        let op = cpu::decode(&rom[src..], cells[src].state).unwrap();
+        let kind = if op.is_call() {
+            "call"
+        } else if matches!(op.name, "rts" | "rtl" | "rti") {
+            "return"
+        } else if op.ends_block() || op.addr == Addr::Rel {
+            "branch"
+        } else {
+            "next"
+        };
+        edges.insert(Edge {
+            source: canonical(src),
+            target: canonical(dest),
+            kind,
+            evidence: "observed",
+        });
+        if matches!(kind, "branch" | "call") {
+            cells[dest].label = true;
+        }
     }
     let mut work = Vec::new();
     for v in &cart.vectors {
@@ -82,13 +120,18 @@ pub(super) fn discover(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Re
         work.push(Work {
             pc,
             state,
+            facts: if v.name == "reset" {
+                Facts::reset()
+            } else {
+                Facts::default()
+            },
             caller: None,
         });
     }
 
     let mut calls: Vec<Call> = Vec::new();
     // Each invocation needs its own return path, even for a previously seen routine.
-    let mut visited = HashMap::<(u32, Option<usize>), State>::new();
+    let mut visited = HashMap::<(u32, Option<usize>), (State, Facts)>::new();
     // Trace starts are already reserved. Also visit those unreachable
     // from the vectors, without treating adjacent samples as successors.
     let mut observed = cells
@@ -98,6 +141,7 @@ pub(super) fn discover(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Re
         .map(|(i, c)| Work {
             pc: canonical(i),
             state: c.state,
+            facts: Facts::default(),
             caller: None,
         })
         .collect::<Vec<_>>()
@@ -106,12 +150,14 @@ pub(super) fn discover(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Re
     while let Some(Work {
         pc,
         mut state,
+        mut facts,
         caller,
     }) = work.pop().or_else(|| observed.next())
     {
         if budget == 0 {
             return Ok(Discovery {
                 cells,
+                edges,
                 limited: true,
             });
         }
@@ -123,13 +169,14 @@ pub(super) fn discover(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Re
         if cells[pos].observed != 0 {
             state = cells[pos].state;
         }
-        if let Some(old) = visited.get_mut(&(pc, caller)) {
-            if !old.merge(state) {
+        if let Some((old, known)) = visited.get_mut(&(pc, caller)) {
+            if !(old.merge(state) | known.join(&facts)) {
                 continue;
             }
             state = *old;
+            facts = known.clone();
         } else {
-            visited.insert((pc, caller), state);
+            visited.insert((pc, caller), (state, facts.clone()));
         }
         if cells[pos].size == Cell::OPERAND {
             conflict(&mut cells, pos);
@@ -178,78 +225,184 @@ pub(super) fn discover(cart: &Cartridge, rom: &[u8], trace: Option<&Path>) -> Re
             }
         }
 
+        let mut edge = |target, kind, evidence| {
+            edges.insert(Edge {
+                source: pc,
+                target,
+                kind,
+                evidence,
+            });
+        };
+        if op.target(pc).is_none()
+            && let Some(target) = facts.address(op)
+            && cart.offset(target).is_some()
+        {
+            edge(target, "data", "operand");
+        }
         let next = Work {
             pc: (pc & 0xff0000) | u32::from((pc as u16).wrapping_add(op.len as u16)),
-            state: state.after(op),
+            state: facts.step(pc, op, state),
+            facts,
             caller,
         };
         if matches!(op.name, "rts" | "rtl") {
             if let Some(id) = caller {
                 let call = &calls[id];
-                if call.long == (op.name == "rtl") {
+                let short = call.long && op.name == "rts" && pc >> 16 == call.resume.pc >> 16;
+                if (call.long == (op.name == "rtl") || short) && next.facts.balanced() {
+                    // Same-bank RTS pops the PC but leaves JSL's bank on the stack.
+                    let mut returned = next.facts;
+                    returned.resume(&call.resume.facts, short.then_some((pc >> 16) as u8));
+                    edge(call.resume.pc, "return", "stack");
                     work.push(Work {
                         state,
-                        ..call.resume
+                        facts: returned,
+                        ..call.resume.clone()
                     });
                 } else {
                     cells[pos].issue = Some("unmatched_return");
+                    edge(call.resume.pc, "candidate", "unmatched_return");
                 }
             }
             continue;
         }
-        if matches!(op.addr, Addr::PointerX | Addr::Pointer | Addr::PointerLong) {
-            cells[pos].issue = Some("indirect_transfer");
-            // Only mark a backed pointer at the operand, never guess the
-            // extent of an indexed table or follow an unknown index.
-            let base = if op.addr == Addr::PointerX {
-                pc & 0xff0000
-            } else {
-                0
-            };
-            if let Some(p) = cart.offset(base | op.value) {
-                let n = if op.addr == Addr::PointerLong { 3 } else { 2 };
-                if p % BANK + n <= BANK {
+        let indirect = matches!(op.addr, Addr::PointerX | Addr::Pointer | Addr::PointerLong);
+        let mut targets = Vec::new();
+        if indirect {
+            let (slot, entries) = pointers(cart, rom, pc, op, &next.facts);
+            if let Some((base, n)) = slot {
+                edge(base, "data", "pointer");
+                if let Some(p) = cart.offset(base)
+                    && p % BANK + n <= BANK
+                {
                     for c in &mut cells[p..p + n] {
                         c.pointer = true;
                     }
                     cells[p].label = true;
                 }
             }
-            continue;
+            targets = entries;
+            if targets.is_empty() {
+                cells[pos].issue = Some("indirect_transfer");
+                edge(
+                    (if op.addr == Addr::PointerX {
+                        pc & 0xff0000
+                    } else {
+                        0
+                    }) | op.value,
+                    "candidate",
+                    "pointer_location",
+                );
+            }
+        } else if let Some(target) = op.target(pc) {
+            if op.name == "per" {
+                edge(target, "data", "relative");
+            } else {
+                targets.push(target);
+            }
         }
         if !op.ends_block() && !op.is_call() {
-            work.push(next);
+            edge(next.pc, "next", "sequential");
+            work.push(next.clone());
         }
-        if let Some(target) = op.target(pc).filter(|_| op.name != "per") {
+        for target in targets {
             let Some(dest) = cart.offset(target).filter(|i| !HEADER.contains(i)) else {
                 cells[pos].issue = Some("unmapped_target");
+                edge(target, "candidate", "unmapped_target");
                 continue;
             };
+            if cells[dest].pointer && cells[dest].observed == 0 {
+                edge(target, "candidate", "pointer_overlap");
+                cells[pos].issue = Some("pointer_overlap");
+                continue;
+            }
             cells[dest].label = true;
-            let caller = if op.is_call() {
+            let mut incoming = next.clone();
+            incoming.pc = target;
+            if op.is_call() {
+                // A recursive entry already on this path cannot prove a new return.
+                let recursive = std::iter::successors(caller, |id| calls[*id].resume.caller)
+                    .any(|id| visited.contains_key(&(target, Some(id))));
+                if recursive {
+                    edge(target, "call", "recursive");
+                    cells[pos].issue = Some("recursive_call");
+                    continue;
+                }
                 let depth = caller.map_or(1, |id| calls[id].depth + 1);
                 if depth > 32 {
                     cells[pos].issue = Some("call_depth_limit");
+                    edge(target, "candidate", "call_depth_limit");
                     continue;
                 }
                 calls.push(Call {
                     depth,
-                    resume: next,
+                    resume: next.clone(),
                     long: op.name == "jsl",
                 });
-                Some(calls.len() - 1)
-            } else {
-                caller
-            };
-            work.push(Work {
-                pc: target,
-                state,
-                caller,
-            });
+                incoming.caller = Some(calls.len() - 1);
+                incoming.facts.enter();
+            }
+            edge(
+                target,
+                if op.is_call() { "call" } else { "branch" },
+                if indirect { "pointer" } else { "direct" },
+            );
+            work.push(incoming);
         }
     }
     Ok(Discovery {
         cells,
+        edges,
         limited: false,
     })
+}
+
+// The indirect operand is in bank zero unless indexed by X. A short
+// target always retains PBR, even when its pointer is in another bank.
+fn pointers(
+    cart: &Cartridge,
+    rom: &[u8],
+    pc: u32,
+    op: Op,
+    facts: &Facts,
+) -> (Option<(u32, usize)>, Vec<u32>) {
+    let bank = pc & 0xff0000;
+    let width = if op.addr == Addr::PointerLong { 3 } else { 2 };
+    let (base, count) = if op.addr == Addr::PointerX {
+        match facts.x {
+            Value::Constant(n) => (bank | (op.value as u16).wrapping_add(n) as u32, 1),
+            Value::Range { count, stride: 2 } => (bank | op.value, count),
+            _ => return (None, vec![]),
+        }
+    } else if width == 2
+        && let Some((addr, value)) = facts.store
+        && u32::from(addr) == op.value
+    {
+        match value {
+            Value::Constant(n) => return (None, vec![bank | u32::from(n)]),
+            Value::Table { base, count } => (base, count),
+            _ => return (None, vec![]),
+        }
+    } else {
+        (op.value, 1)
+    };
+    let bytes = width * usize::from(count);
+    let Some(p) = cart
+        .offset(base)
+        .filter(|p| p % BANK + bytes <= BANK && !(*p < HEADER.end && *p + bytes > HEADER.start))
+    else {
+        return (None, vec![]);
+    };
+    let targets = rom[p..p + bytes]
+        .chunks_exact(width)
+        .map(|b| {
+            let pb = if width == 2 {
+                bank
+            } else {
+                u32::from(b[2]) << 16
+            };
+            pb | u32::from(u16::from_le_bytes([b[0], b[1]]))
+        })
+        .collect();
+    (Some((base, bytes)), targets)
 }

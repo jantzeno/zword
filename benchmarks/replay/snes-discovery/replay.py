@@ -1,4 +1,4 @@
-"""Local LoROM replay. Never writes in the ROM or reference directories."""
+"""Local SNES replay. Never writes in the ROM or reference directories."""
 import argparse
 import hashlib
 import json
@@ -17,7 +17,8 @@ def reference(root, rom, trace, size):
     """Reuse the external project's read-only listing and three trace readers."""
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(root / 'tools/scripts'))
-    from review_game import Store, instruction_states, load_bank, is_data_directive
+    from review_game import (Store, instruction_states, load_bank, is_data_directive,
+                             iter_observations, rom_offset)
 
     expected = {}
     for bank in range(len(rom) // size):
@@ -26,12 +27,21 @@ def reference(root, rom, trace, size):
             if not is_data_directive(body):
                 expected[pos] = length
     states = set()
+    edges = set()
     store = Store(root / 'corpus')
     for run in store.runs():
         if run['status'] != 'complete' or run['provenance']['modifications']:
             continue
         require(run['metadata']['rom_sha256'] == hashlib.sha256(rom).hexdigest(),
                 'capture belongs to a different ROM')
+        if 'resource-observations.tsv' in run['artifacts']:
+            for row in iter_observations(store.read(run, 'resource-observations.tsv')):
+                if row['kind'] != 'successor':
+                    continue
+                src, dst = (row['value'][k] for k in ('source', 'target'))
+                a, b = rom_offset(src['pc']), rom_offset(dst['pc'])
+                if a is not None and b is not None and rom[a] in (0x6c, 0x7c, 0xdc, 0xfc, 0x60, 0x6b):
+                    edges.add((a, rom[a], src['m']*32 + src['x']*16, src['e'], b))
         for pos, op, mx, e, raw in instruction_states(store, run):
             if pos is None:
                 continue
@@ -41,9 +51,13 @@ def reference(root, rom, trace, size):
             states.add((pos, op, mx, e))
     require(expected and states, 'missing reference instructions or observations')
     with trace.open('x') as f:
-        f.write('offset\topcode\tstatus_mx\temulation\n')
+        f.write('offset\topcode\tstatus_mx\temulation\tnext_offset\n')
         for row in sorted(states):
-            f.write('%06X\t%02X\t%02X\t%d\n' % row)
+            f.write('%06X\t%02X\t%02X\t%d\t-\n' % row)
+        starts = {r[0] for r in states}
+        for row in sorted(edges):
+            if row[:4] in states and row[4] in starts:
+                f.write('%06X\t%02X\t%02X\t%d\t%06X\n' % row)
     return expected, states
 
 
