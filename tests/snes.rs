@@ -1529,3 +1529,109 @@ fn snes_wram_upload_correlates_only_exact_output_ranges() {
     assert_eq!(markers[0]["source"]["possible_upload"]["port"], 0x2118);
     assert!(markers[1]["source"].get("possible_upload").is_none());
 }
+
+#[test]
+fn snes_observed_jump_propagates_only_compatible_modes() {
+    let tmp = Scratch::new("snes-witness-mode");
+    let root = &tmp.0;
+    // X is known before the first JMP. It selects a target at the observed destination.
+    let mut b = vec![0xa2, 2, 0x6c, 8, 0];
+    b.resize(16, 0);
+    b.extend([0x7c, 0x20, 0x80]);
+    b.resize(32, 0);
+    b.extend([36, 0x80, 37, 0x80, 0x60, 0x60]);
+    fs::write(root.join("rom"), snes(&b)).unwrap();
+    let trace = |rows: &str| {
+        fs::write(
+            root.join("trace"),
+            format!("offset\topcode\tstatus_mx\temulation\tnext_offset\n{rows}"),
+        )
+        .unwrap();
+        cli(root, &["snes-analyze", "rom", "--trace", "trace"])
+    };
+    let matched = trace("2\t6C\t30\t1\t10\n10\t7C\t30\t1\t-\n2\t6C\t30\t1\t10\n");
+    assert_eq!(matched["coverage"]["observed_starts"], 2);
+    assert_eq!(matched["coverage"]["instructions"], 4, "{matched}");
+    let x = cli(
+        root,
+        &["xrefs", matched["binary_id"].as_str().unwrap(), "0x8025"],
+    );
+    assert_eq!(x["total"], 1, "{x}");
+    let incompatible = trace("2\t6C\t30\t1\t-\n2\t6C\t30\t0\t10\n10\t7C\t30\t0\t-\n");
+    assert_eq!(
+        incompatible["coverage"]["instructions"], 3,
+        "{incompatible}"
+    );
+    let multi = trace("2\t6C\t30\t1\t10\n2\t6C\t30\t1\t24\n10\t7C\t30\t1\t-\n24\t60\t30\t1\t-\n");
+    assert_eq!(multi["coverage"]["instructions"], 4);
+    assert_eq!(
+        cli(root, &["snes-analyze", "rom"])["coverage"]["instructions"],
+        2
+    );
+}
+
+#[test]
+fn snes_witnessed_call_resumes_only_its_matching_frame() {
+    let tmp = Scratch::new("snes-witness-return");
+    let root = &tmp.0;
+    let mut b = vec![0xfc, 0x40, 0x80, 0xea, 0x60, 0x60, 0, 0, 0x60];
+    // A second observed caller has a different continuation.
+    b.resize(16, 0);
+    b.extend([0xfc, 0x40, 0x80, 0xea, 0x60]);
+    fs::write(root.join("rom"), snes(&b)).unwrap();
+    let trace = "offset\topcode\tstatus_mx\temulation\tnext_offset\n0\tFC\t30\t1\t8\n10\tFC\t30\t1\t8\n8\t60\t30\t1\t3\n3\tEA\t30\t1\t-\n8\t60\t30\t1\t13\n13\tEA\t30\t1\t-\n";
+    fs::write(root.join("trace"), trace).unwrap();
+    let v = cli(root, &["snes-analyze", "rom", "--trace", "trace"]);
+    let id = v["binary_id"].as_str().unwrap();
+    let caller = cli(root, &["function-at", id, "0x8004"]);
+    assert_eq!(caller["function"]["rom_offset"], 0, "{caller}");
+    let other = cli(root, &["function-at", id, "0x8014"]);
+    assert!(other["function"].is_null(), "{other}");
+    let code = cli(root, &["decompile", id, "0x8000", "--detail", "full"]);
+    assert!(
+        code["pseudocode"].as_str().unwrap().contains("return;"),
+        "{code}"
+    );
+    let solitary = trace
+        .lines()
+        .filter(|line| !line.starts_with("0\t") && !line.starts_with("10\t"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(root.join("trace"), solitary).unwrap();
+    let v = cli(root, &["snes-analyze", "rom", "--trace", "trace"]);
+    assert!(
+        cli(
+            root,
+            &["function-at", v["binary_id"].as_str().unwrap(), "0x8004"]
+        )["function"]
+            .is_null()
+    );
+}
+
+#[test]
+fn snes_capture_pairs_each_jump_with_its_own_registers() {
+    let tmp = Scratch::new("snes-capture-jumps");
+    let root = &tmp.0;
+    let mut rom = snes(&[0x60]);
+    rom[16..19].copy_from_slice(&[0x6c, 8, 0]);
+    rom[32..35].copy_from_slice(&[0x7c, 64, 0x80]);
+    rom[48..51].copy_from_slice(&[0x7c, 80, 0x80]);
+    rom[64..68].copy_from_slice(&[96, 0x80, 97, 0x80]);
+    rom[80..84].copy_from_slice(&[98, 0x80, 99, 0x80]);
+    rom[96..100].fill(0x60);
+    fs::write(root.join("rom"), rom).unwrap();
+    let v = cli(root, &["snes-analyze", "rom"]);
+    let capture = serde_json::json!({"version":2,"binary_id":v["parent_binary_id"],"states":[
+        {"pc":32784,"opcode":108,"emulation":true,"status":48,"x":0,"next_pc":32800},
+        {"pc":32784,"opcode":108,"emulation":true,"status":48,"x":2,"next_pc":32816},
+        {"pc":32800,"opcode":124,"emulation":true,"status":48},
+        {"pc":32816,"opcode":124,"emulation":true,"status":48}
+    ]});
+    fs::write(root.join("samples"), capture.to_string()).unwrap();
+    let r = cli(root, &["snes-analyze", "rom", "--capture", "samples"]);
+    assert_eq!(r["coverage"]["instructions"], 6, "{r}");
+    for addr in ["0x8060", "0x8063"] {
+        let x = cli(root, &["xrefs", r["binary_id"].as_str().unwrap(), addr]);
+        assert_eq!(x["total"], 1, "{x}");
+    }
+}

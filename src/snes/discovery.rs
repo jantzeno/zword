@@ -87,6 +87,7 @@ pub(super) struct Range {
 }
 
 pub(super) struct Discovery {
+    pub successors: trace::Successors,
     pub ranges: BTreeSet<Range>,
     pub transfers: BTreeSet<super::hardware::Transfer>,
     pub inputs: std::collections::BTreeMap<usize, Inputs>,
@@ -98,6 +99,8 @@ pub(super) struct Discovery {
 #[derive(Clone)]
 struct Work {
     pc: u32,
+    // Only a capture sample can establish this exact instruction-local successor.
+    sample_next: Option<u32>,
     state: State,
     facts: Facts,
     // Index of the call whose matching return would resume the caller.
@@ -190,6 +193,7 @@ pub(super) fn focused(
             ..state
         },
         facts,
+        sample_next: None,
         caller: None,
     };
     walk(cart, rom, None, Some((source, start)))
@@ -218,7 +222,10 @@ fn walk(
     let mut successors = if let Some(path) = trace {
         trace::apply(path, cart, rom, &mut cells)?
     } else {
-        BTreeSet::new()
+        focus
+            .as_ref()
+            .map(|(old, _)| old.successors.clone())
+            .unwrap_or_default()
     };
     let mut samples = Vec::new();
     let mut sampled = HashMap::<usize, u8>::new();
@@ -257,6 +264,7 @@ fn walk(
                 pc: s.pc,
                 state,
                 facts: Facts::captured(s, state)?,
+                sample_next: s.next_pc,
                 caller: None,
             });
         }
@@ -266,7 +274,9 @@ fn walk(
                     .offset(pc)
                     .filter(|&i| cells[i].observed != 0)
                     .ok_or_else(|| anyhow::anyhow!("unobserved capture successor"))?;
-                successors.insert((cart.offset(s.pc).unwrap(), dest));
+                *successors
+                    .entry((cart.offset(s.pc).unwrap(), dest))
+                    .or_default() |= 1 << ((s.status & 48) / 16 + 4 * u8::from(s.emulation));
             }
         }
     }
@@ -287,7 +297,7 @@ fn walk(
     let mut edges = BTreeSet::new();
     let mut transfers = BTreeSet::new();
     let mut ranges = BTreeSet::new();
-    for &(src, dest) in &successors {
+    for &(src, dest) in successors.keys() {
         let op = cpu::decode(&rom[src..], cells[src].state).unwrap();
         let kind = if op.is_call() {
             "call"
@@ -327,6 +337,7 @@ fn walk(
             } else {
                 Facts::interrupt()
             },
+            sample_next: None,
             caller: None,
         });
     }
@@ -347,22 +358,18 @@ fn walk(
                 pc,
                 state,
                 facts: Facts::manual(cart.review.sa1.contains(&cart.offset(pc).unwrap())),
+                sample_next: None,
                 caller: None,
             });
         }
     }
     // Explore explicit samples before joining their facts with unobserved inputs.
+    samples.sort_by_key(|w| w.sample_next.is_some());
     work.extend(samples);
     let focused = focus.is_some();
-    if let Some((orig, seed)) = focus {
+    if let Some((_, seed)) = focus {
         work.clear();
         edges.clear();
-        edges.extend(
-            orig.edges
-                .iter()
-                .copied()
-                .filter(|e| e.evidence == "observed"),
-        );
         edges.insert(Edge {
             source: seed.pc,
             target: seed.pc,
@@ -376,8 +383,7 @@ fn walk(
     let mut leaves = HashMap::<(u32, u32), (usize, Work)>::new();
     let mut invocations = HashMap::<(u32, u32, u32), u16>::new();
     // Each invocation needs its own return path, even for a previously seen routine.
-    let mut visited =
-        HashMap::<(u32, usize, Option<usize>, [Option<bool>; 3], u8), (State, Facts)>::new();
+    let mut visited = HashMap::<_, (State, Facts)>::new();
     // Trace starts are already reserved. Also visit those unreachable
     // from the vectors, without treating adjacent samples as successors.
     let mut observed = cells
@@ -394,6 +400,7 @@ fn walk(
             pc,
             state,
             facts: Facts::default(),
+            sample_next: None,
             caller: None,
         });
     let mut active = std::collections::VecDeque::new();
@@ -404,6 +411,7 @@ fn walk(
         pc,
         mut state,
         mut facts,
+        sample_next,
         caller,
     }) = active
         .pop_front()
@@ -420,6 +428,7 @@ fn walk(
         };
         if budget == 0 {
             return Ok(Discovery {
+                successors,
                 ranges,
                 transfers,
                 inputs,
@@ -451,6 +460,7 @@ fn walk(
         if cells[pos].manual && (!cells[pos].is_start() || cells[pos].gsu.is_some()) {
             continue;
         }
+        let path_mode = state;
         if cells[pos].manual {
             state = cells[pos].state;
         } else if cells[pos].observed != 0 {
@@ -463,7 +473,14 @@ fn walk(
             state.x = observed.x.or(state.x);
         }
         // Keep incompatible paths separate until after status changes.
-        let key = (pc, pos, caller, [state.e, state.m, state.x], facts.turn);
+        let key = (
+            pc,
+            pos,
+            caller,
+            [state.e, state.m, state.x],
+            facts.turn,
+            sample_next,
+        );
         if let Some((old, known)) = visited.get_mut(&key) {
             if !(old.merge(state) | known.join(&facts)) {
                 continue;
@@ -526,6 +543,58 @@ fn walk(
             }
         }
 
+        // Only a mode witnessed on both ends can carry facts across a jump.
+        let indirect = matches!(op.addr, Addr::PointerX | Addr::Pointer | Addr::PointerLong);
+        let returning = matches!(op.name, "rts" | "rtl");
+        let mut witnessed = None;
+        let mut multiple = false;
+        if (indirect || focused && returning) && !facts.sa1 && cells[pos].observed != 0 {
+            let exact = sample_next.and_then(|addr| cart.offset(addr));
+            for (&(_, dest), &modes) in
+                successors.range((pos, exact.unwrap_or(0))..=(pos, exact.unwrap_or(usize::MAX)))
+            {
+                if !observed_modes(modes & cells[dest].observed)
+                    .any(|m| compatible(path_mode, m) && compatible(state, m))
+                {
+                    continue;
+                }
+                let long = op.addr == Addr::PointerLong || op.name == "rtl";
+                let target = sample_next.unwrap_or_else(|| {
+                    if long {
+                        cart.canonical(dest)
+                    } else {
+                        (pc & 0xff0000) | (cart.canonical(dest) & 65535)
+                    }
+                });
+                if (!long && target >> 16 != pc >> 16)
+                    || cart.offset(cart.project(target, facts.mmc)) != Some(dest)
+                    || cells[dest].sa1
+                    || cells[dest].gsu.is_some()
+                {
+                    continue;
+                }
+                if focused {
+                    edges.insert(Edge {
+                        source: site,
+                        target: cart.canonical(dest),
+                        kind: if returning {
+                            "return"
+                        } else if op.is_call() {
+                            "call"
+                        } else {
+                            "branch"
+                        },
+                        evidence: "observed",
+                    });
+                }
+                if witnessed.replace(target).is_some() {
+                    multiple = true;
+                    if !focused {
+                        break;
+                    }
+                }
+            }
+        }
         let input = Inputs {
             state,
             db: facts.db,
@@ -609,6 +678,7 @@ fn walk(
                         State::native()
                     },
                     facts: entry,
+                    sample_next: None,
                     caller: None,
                 });
             }
@@ -669,6 +739,7 @@ fn walk(
         }
         let mut next = Work {
             pc: (pc & 0xff0000) | u32::from((pc as u16).wrapping_add(op.len as u16)),
+            sample_next: None,
             state: facts.interpret(pc, site, op, state, loaded),
             facts,
             caller,
@@ -678,7 +749,6 @@ fn walk(
             edge(cart.canonical(r.offset), "data", "block_copy");
             ranges.insert(r);
         }
-        let returning = matches!(op.name, "rts" | "rtl");
         let dispatch = next.facts.dispatch();
         let pushed = if returning {
             next.facts.stack_target(pc, op.name == "rtl")
@@ -729,14 +799,26 @@ fn walk(
                     let mut returned = next.facts;
                     returned.resume(&call.resume.facts, short.then_some((pc >> 16) as u8));
                     edge(resume, "return", "stack");
+                    let dest = cart.project(resume, mmc);
+                    let confirmed = cart.offset(dest).is_some_and(|q| {
+                        successors.get(&(pos, q)).is_some_and(|modes| {
+                            observed_modes(*modes & cells[q].observed)
+                                .any(|m| compatible(path_mode, m) && compatible(state, m))
+                        })
+                    });
                     edges.insert(Edge {
                         source: call.site,
-                        target: cart.project(resume, mmc),
+                        target: dest,
                         kind: "resume",
-                        evidence: "stack",
+                        evidence: if confirmed {
+                            "observed_resume"
+                        } else {
+                            "stack"
+                        },
                     });
                     let result = Work {
                         pc: resume,
+                        sample_next: None,
                         state,
                         facts: returned,
                         caller: call.resume.caller,
@@ -752,7 +834,6 @@ fn walk(
             }
             continue;
         }
-        let indirect = matches!(op.addr, Addr::PointerX | Addr::Pointer | Addr::PointerLong);
         let mut targets = Vec::new();
         if indirect && op.addr != Addr::PointerX {
             for i in 0..if op.addr == Addr::PointerLong { 3 } else { 2 } {
@@ -853,6 +934,16 @@ fn walk(
             }
             schedule(fall);
         }
+        // An unordered multi-target trace does not pair a particular caller or
+        // register file with any one destination. Those starts have their own seeds.
+        let via_trace = indirect && targets.is_empty() && !multiple && witnessed.is_some();
+        if via_trace {
+            targets.extend(witnessed);
+        }
+        if targets.len() > 1 {
+            let mut seen = BTreeSet::new();
+            targets.retain(|t| seen.insert(*t));
+        }
         for target in targets {
             let Some(dest) = cart
                 .offset(cart.project(target, mmc))
@@ -889,6 +980,7 @@ fn walk(
                         caller,
                         [next.state.e, next.state.m, next.state.x],
                         next.facts.turn,
+                        None,
                     ))
                     .is_some_and(|(_, old)| next.facts.changed_selector(old))
             {
@@ -952,23 +1044,26 @@ fn walk(
                 incoming.caller = Some(calls.len() - 1);
                 incoming.facts.enter(next.pc, op.name == "jsl");
             }
-            edge(
-                target,
-                if op.is_call() { "call" } else { "branch" },
-                if pushed.is_some() {
-                    "stack_target"
-                } else if reviewed.is_some() {
-                    "review"
-                } else if indirect {
-                    "pointer"
-                } else {
-                    "direct"
-                },
-            );
+            if !via_trace {
+                edge(
+                    target,
+                    if op.is_call() { "call" } else { "branch" },
+                    if pushed.is_some() {
+                        "stack_target"
+                    } else if reviewed.is_some() {
+                        "review"
+                    } else if indirect {
+                        "pointer"
+                    } else {
+                        "direct"
+                    },
+                );
+            }
             schedule(incoming);
         }
     }
     Ok(Discovery {
+        successors,
         ranges,
         transfers,
         inputs,

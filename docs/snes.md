@@ -556,6 +556,12 @@ overwrite invalidates a symbolic word. At joins the value and the
 writing instruction must each agree to retain that fact. Index changes
 preserve a proven range only when the result fits the register.
 
+A single observed indirect destination can carry the caller's facts
+when both ends agree with its CPU mode. A capture with `next_pc`
+pairs the destination with that sample's registers. Multiple compatible
+destinations without such a pairing remain independent starts. A
+witnessed return can confirm a matching continuation on the stack.
+
 A known address pushed onto the stack can prove a computed return
 destination. A jump through a pointer can act as a call when the
 callee consumes that pushed return frame and resumes immediately after

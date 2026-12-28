@@ -352,6 +352,7 @@ pub(super) fn discover(cart: &Cartridge, ram: &[u8]) -> Result<Discovery> {
         };
     }
     let mut code = Discovery {
+        successors: Default::default(),
         ranges: Default::default(),
         transfers: Default::default(),
         inputs,
