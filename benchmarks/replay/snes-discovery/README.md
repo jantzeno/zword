@@ -1,0 +1,40 @@
+# SNES disassembly replay
+
+Run an optional round-trip check on local cartridge images. The Rust tests
+use synthetic inputs. Keep images, reference projects, traces and generated
+assembly outside the repository.
+
+Use Python 3.9 or newer, Make and WLA-DX with `wla-65816` and `wlalink`.
+
+```sh
+cargo build --locked --bin zword
+python3 -B benchmarks/replay/snes-discovery/replay.py target/debug/zword /path/to/inputs
+```
+
+Supply a directory of supported `.sfc` or `.smc` files, or a parent with a
+`ROMS` subdirectory. Filenames are arbitrary. The harness uses a temporary
+store and build directory. It reports aggregate results without filenames,
+titles, hashes or individual cartridge measurements.
+
+Each run checks header and checksum validity, byte accounting, reset
+mapping, instruction boundaries in the generated source, and a byte-for-byte
+rebuild including any copier prefix. Copies with the same payload must
+produce the same CPU instruction boundaries.
+
+## Optional reference comparison
+
+To measure discovery against a private listing, add
+`--reference /path/to/input.sfc /path/to/project`. Select an input from
+the directory being tested. The project must provide a compatible
+`tools/scripts/review_game.py` and a `corpus` of complete, unmodified
+captures. Only select trusted projects because the harness imports that
+Python module and its dependencies.
+
+The harness compares static and trace-assisted instruction starts and
+lengths with the listing. Precision is the matching count divided by all
+emitted CPU instructions. Recall divides the same count by all reference
+instructions. A matching rebuild alone cannot establish code boundaries.
+
+To retain the normalized observations, add `--save-trace /private/states.tsv`.
+Choose a new file outside the input and reference directories. Pass the
+result to `snes-export --trace` to repeat the analysis locally.

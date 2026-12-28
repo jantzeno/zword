@@ -1,0 +1,109 @@
+# SNES LoROM cartridges
+
+Zword reads standard SlowROM and FastROM LoROM dumps with 32 KiB banks, up to
+4 MiB. It recognizes the cartridge from its internal header, without relying
+on the filename. ROMs can have a 512-byte copier prefix. A file must have
+one plausible header with a valid checksum/complement pair and a reset
+vector in ROM. A payload checksum mismatch is reported and the stored
+bytes are preserved. Inspection identifies HiROM and Super FX cartridges,
+but disassembly and export support only standard LoROM with map byte
+`$20` or `$30` and cartridge type `$00` through `$02`. A nonstandard
+map byte such as `$53` can leave the file unrecognized.
+
+## Inspect and disassemble
+
+```sh
+zword inspect game.sfc
+zword import game.sfc
+zword read-native-bytes "$id" 0x008000 --length 16
+zword instructions-at "$id" 0x008000 --count 8
+zword instructions-at "$id" 0x808100 --snes-mode m16x8
+```
+
+Set `id` to the `binary_id` from the import. Use 24-bit hexadecimal CPU
+addresses. For example, `0x008000` and `0x808000` refer to the first
+payload byte. An instruction's `file_offset` counts from the start of the
+original input, including any prefix. Work RAM and I/O have no ROM backing.
+The segment list includes mirrors. An executable mapping can also hold data.
+
+On MCP, use `import_artifact`, `inspect_artifact` and `instructions_at`.
+For example, call `instructions_at` with the following arguments after import.
+
+```json
+{"binary_id":"<id>","address":"0x808100","snes_mode":"m16x8","count":8}
+```
+
+Each window starts at the supplied boundary and reads up to 64 instructions
+in order. The reset entry defaults to emulation mode. Elsewhere the
+initial widths are unknown. Choose `emulation` or a native mode
+(`m8x8`, `m8x16`, `m16x8`, `m16x16`). The first number gives the accumulator
+width and the second gives the index width in bits.
+
+The decoder tracks E, M, X and carry through mode changes. It loses
+knowledge across calls and unconditional transfers in a linear window.
+When `next_address` is present, pass `next_snes_mode` back unchanged
+as `--snes-mode` or `snes_mode` to continue. A question mark in that
+value means an unknown flag. If the next immediate needs an unknown
+width, the window reports `unknown_snes_width` and the original opcode.
+Resume there with an explicit mode supported by other evidence.
+
+## Export a WLA-DX project
+
+```sh
+zword snes-export game.sfc --output generated
+make -C generated
+cmp game.sfc generated/game.smc
+```
+
+Export accepts a file or imported binary ID and uses the usual `--store`.
+Choose a new directory in an existing parent. A previous project is
+never overwritten. The generated source is self-contained and contains
+the entire ROM. Keep it private along with the original and the store.
+
+Install Make, `wla-65816` and `wlalink` to rebuild (tested with WLA-DX
+10.9a). Each source bank represents one physical bank. A label such as
+`L000100` refers to a hexadecimal offset in the headerless payload.
+Operands retain their encoded width and bank. The header and vectors
+are literal bytes so rebuilding after an edit does not repair checksums.
+For a prefixed input, Make builds the payload as `game.sfc` and prepends
+`src/copier.bin` to produce `game.smc`. The symbol file is `game.sym`.
+
+Discovery starts at valid vectors and follows direct calls and branches.
+A caller resumes on a matching return. Indirect dispatch, nonstandard
+return sequences and ambiguous widths can leave large regions undiscovered.
+The walk limits call depth to 32 and uses the discovery candidate budget.
+A known indirect operand may identify a pointer location without proving
+the size of its table. Unresolved regions stay editable as `.db` lines.
+The export summary distinguishes observed, inferred, pointer, header,
+conflicting and unclassified bytes. `analysis.json` includes the first
+4,096 issues by headerless offset. A partial analysis can still reproduce
+the input exactly. SNES pseudocode and sweeps are unsupported.
+
+## Add instruction observations
+
+```sh
+zword snes-export game.sfc --output observed --trace states.tsv
+```
+
+Use a tab-separated file up to 32 MiB with these exact column names.
+Values below illustrate the format for an opcode at payload offset zero.
+
+```text
+offset	opcode	status_mx	emulation
+000000	78	30	1
+```
+
+All fields are hexadecimal. `status_mx` contains only the M and X flags
+(mask `30`), and `emulation` is 0 or 1. Blank lines and lines beginning
+with `#` are ignored. Each observation must match the ROM opcode and fit
+within a bank. Multiple modes at one offset must agree on length.
+Incompatible observations fail before the project is created.
+Trace data is local to this export. The [replay harness](../benchmarks/replay/snes-discovery/README.md)
+shows how to normalize existing captures and check boundaries.
+
+## References
+
+- [W65C816S instruction set and operation tables](https://www.westerndesigncenter.com/wdc/documentation/w65c816s.pdf)
+- [SNES cartridge header and checksum](https://snes.nesdev.org/wiki/ROM_header)
+- [SNES memory map](https://snes.nesdev.org/wiki/LoROM)
+- [WLA-DX assembler directives](https://wla-dx.readthedocs.io/en/latest/asmdiv.html)

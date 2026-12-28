@@ -1,0 +1,175 @@
+//! SNES cartridge inspection and 65C816 disassembly. ROM offsets exclude
+//! the optional copier prefix. File offsets always include it.
+use std::io::{self, Read, Seek, SeekFrom};
+
+use anyhow::{Context, Result, ensure};
+use serde::Serialize;
+
+pub(crate) mod cpu;
+mod discovery;
+mod export;
+mod mapping;
+mod trace;
+
+pub use export::export;
+
+pub(crate) const FORMAT: &str = "snes";
+const BANK: usize = 0x8000;
+const MAX_ROM: usize = 128 * BANK;
+const HEADER: std::ops::Range<usize> = 0x7fc0..0x8000;
+
+#[derive(Debug, Serialize)]
+pub struct Vector {
+    pub name: &'static str,
+    pub emulation: bool,
+    pub address: u16,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Cartridge {
+    pub title: String,
+    pub mapper: &'static str,
+    pub map_mode: u8,
+    pub fast_rom: bool,
+    pub cartridge_type: u8,
+    pub region: u8,
+    pub revision: u8,
+    pub prefix_bytes: usize,
+    pub rom_bytes: usize,
+    pub declared_rom_bytes: usize,
+    pub sram_size_code: u8,
+    pub checksum: u16,
+    pub complement: u16,
+    pub reset: u16,
+    pub vectors: Vec<Vector>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unsupported: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+pub struct Report {
+    #[serde(flatten)]
+    pub cartridge: Cartridge,
+    pub computed_checksum: u16,
+    pub checksum_valid: bool,
+}
+
+// Probe at most two 64-byte headers. A file extension is not evidence.
+pub(crate) fn probe(file: &mut (impl Read + Seek), length: u64) -> io::Result<Option<Cartridge>> {
+    if length > (MAX_ROM + 512) as u64 {
+        return Ok(None);
+    }
+    let prefix = length as usize % BANK;
+    let size = length as usize - prefix;
+    if !matches!(prefix, 0 | 512) || size < BANK {
+        return Ok(None);
+    }
+    let mut found = None;
+    for (end, mapper) in [(BANK, "lorom"), (2 * BANK, "hirom")] {
+        if size < end {
+            continue;
+        }
+        let mut h = [0; 64];
+        file.seek(SeekFrom::Start((prefix + end - h.len()) as u64))?;
+        file.read_exact(&mut h)?;
+        let word = |i: usize| u16::from_le_bytes([h[i], h[i + 1]]);
+        let mode = h[21];
+        let reset = word(60);
+        if !matches!(
+            (end == BANK, mode & !0x10),
+            (true, 0x20 | 0x22 | 0x23) | (false, 0x21)
+        ) || !(5..=12).contains(&h[23])
+            || reset < 0x8000
+            || reset == 0xffff
+            || word(28) != !word(30)
+        {
+            continue;
+        }
+        if found.is_some() {
+            return Ok(None);
+        }
+        let unsupported = match (mapper, mode, h[22]) {
+            ("hirom", _, _) => Some("HiROM disassembly is unsupported"),
+            (_, _, 0x13..=0x15 | 0x1a) => Some("Super FX disassembly is unsupported"),
+            (_, 0x20 | 0x30, 0..=2) => None,
+            _ => Some("unsupported SNES mapper or enhancement chip"),
+        };
+        let vectors = [
+            (36, "cop"),
+            (38, "brk"),
+            (40, "abort"),
+            (42, "nmi"),
+            (46, "irq"),
+            (52, "cop"),
+            (56, "abort"),
+            (58, "nmi"),
+            (60, "reset"),
+            (62, "irq_brk"),
+        ]
+        .into_iter()
+        .map(|(i, name)| Vector {
+            name,
+            emulation: i >= 48,
+            address: word(i),
+        })
+        .collect();
+        found = Some(Cartridge {
+            title: h[..21]
+                .iter()
+                .map(|&b| {
+                    if (32..127).contains(&b) {
+                        b as char
+                    } else {
+                        '?'
+                    }
+                })
+                .collect::<String>()
+                .trim_end()
+                .into(),
+            mapper,
+            map_mode: mode,
+            fast_rom: mode & 0x10 != 0,
+            cartridge_type: h[22],
+            region: h[25],
+            revision: h[27],
+            prefix_bytes: prefix,
+            rom_bytes: size,
+            declared_rom_bytes: 1024 << h[23],
+            sram_size_code: h[24],
+            checksum: word(30),
+            complement: word(28),
+            reset,
+            vectors,
+            unsupported,
+        });
+    }
+    Ok(found)
+}
+
+pub(crate) fn read(file: &mut (impl Read + Seek), length: u64) -> Result<(Report, Vec<u8>)> {
+    let cartridge = probe(file, length)?.context("no unambiguous SNES cartridge header")?;
+    file.rewind()?;
+    let mut bytes = vec![0; length as usize];
+    file.read_exact(&mut bytes)?;
+    ensure!(file.read(&mut [0])? == 0, "cartridge length changed");
+    let rom = &bytes[cartridge.prefix_bytes..];
+    let mut computed_checksum = 0u16;
+    for bank in 0..(rom.len() / BANK).next_power_of_two() {
+        let start = cartridge.bank_offset(bank);
+        for &b in &rom[start..start + BANK] {
+            computed_checksum = computed_checksum.wrapping_add(u16::from(b));
+        }
+    }
+    let checksum_valid = computed_checksum == cartridge.checksum;
+    Ok((
+        Report {
+            cartridge,
+            computed_checksum,
+            checksum_valid,
+        },
+        bytes,
+    ))
+}
+
+#[cfg(test)]
+mod tests;

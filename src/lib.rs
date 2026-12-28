@@ -236,6 +236,7 @@ mod semantic_pack;
 pub mod sep;
 pub mod slb2;
 pub mod snapshot_verify;
+pub mod snes;
 // Uses FFI the standard library does not cover (SUP-A1).
 #[allow(unsafe_code)]
 pub mod source_index;

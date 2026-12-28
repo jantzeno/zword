@@ -1,0 +1,130 @@
+use super::{
+    BANK, HEADER,
+    cpu::{self, State},
+    mapping::canonical,
+    probe, read,
+};
+use std::io::Cursor;
+
+fn rom(banks: usize) -> Vec<u8> {
+    let mut bytes = vec![0; banks * BANK];
+    let h = &mut bytes[HEADER];
+    h[21] = 0x30;
+    h[23] = 5 + banks.next_power_of_two().ilog2() as u8;
+    h[28..30].fill(255);
+    h[61] = 128;
+    bytes
+}
+
+#[test]
+fn malformed_or_ambiguous_headers_are_not_recognized() {
+    let recognized = |b: &[u8]| {
+        probe(&mut Cursor::new(b), b.len() as u64)
+            .unwrap()
+            .is_some()
+    };
+    let mut bytes = rom(2);
+    assert!(recognized(&bytes));
+    assert!(!recognized(&bytes[..BANK - 1]));
+    bytes[0x7fdc] = 0;
+    assert!(!recognized(&bytes));
+    bytes[0x7fdc] = 255;
+    bytes[0x7ffd] = 0x20;
+    assert!(!recognized(&bytes));
+    bytes[0x7ffd] = 0x80;
+    bytes.copy_within(HEADER, 0xffc0);
+    bytes[0xffd5] = 0x21;
+    assert!(!recognized(&bytes));
+}
+
+#[test]
+fn mapping_mirrors_small_chip_and_excludes_ram() {
+    let mut bytes = rom(80);
+    bytes[0x7fd8] = 3;
+    bytes[64 * BANK] = 1;
+    let (report, _) = read(&mut Cursor::new(&bytes), bytes.len() as u64).unwrap();
+    assert_eq!(
+        report.computed_checksum,
+        bytes
+            .iter()
+            .fold(3u16, |sum, &b| sum.wrapping_add(b as u16))
+    );
+    assert!(!report.checksum_valid);
+    let c = report.cartridge;
+    for pc in [0x408000, 0xc08000, 0x508000, 0xe08000, 0xf08000] {
+        assert_eq!(c.offset(pc), Some(64 * BANK));
+    }
+    for pc in [0x7e8000, 0x7f8000, 0x700000, 0xf00000, 0x002100, 0x01008000] {
+        assert_eq!(c.offset(pc), None);
+    }
+    let full = rom(128);
+    let cart = probe(&mut Cursor::new(&full), full.len() as u64)
+        .unwrap()
+        .unwrap();
+    for offset in (0..full.len()).step_by(BANK) {
+        assert_eq!(cart.offset(canonical(offset)), Some(offset));
+    }
+}
+
+#[test]
+fn status_changes_keep_accumulator_and_index_independent() {
+    let mut s = State::emulation();
+    for bytes in [&[0x18][..], &[0xfb], &[0xc2, 0x30], &[0xe2, 0x20]] {
+        s = s.after(cpu::decode(bytes, s).unwrap());
+        assert_eq!(State::parse(&s.mode()).unwrap(), s);
+    }
+    assert_eq!(cpu::decode(&[0xa9, 1, 2], s).unwrap().len, 2);
+    assert_eq!(cpu::decode(&[0xa2, 1, 2], s).unwrap().len, 3);
+    s = s.after(cpu::decode(&[0x28], s).unwrap());
+    assert_eq!(
+        cpu::decode(&[0xa2, 1, 2], s).unwrap_err(),
+        cpu::Error::Width
+    );
+    assert_eq!(
+        cpu::decode(&[0x22, 0, 0], s).unwrap_err(),
+        cpu::Error::Truncated
+    );
+    assert_eq!(
+        cpu::decode(&[0x80, 0xfe], s).unwrap().target(0x84fffe),
+        Some(0x84fffe)
+    );
+    assert_eq!(
+        cpu::decode(&[0x82, 1, 0], s).unwrap().target(0x84fffd),
+        Some(0x840001)
+    );
+    assert_eq!(
+        cpu::decode(&[0x20, 0x34, 0x80], s)
+            .unwrap()
+            .target(0x848000),
+        Some(0x848034)
+    );
+}
+
+#[test]
+fn every_instruction_checks_its_full_encoding() {
+    for opcode in 0..=255 {
+        let bytes = [opcode, 0x34, 0x12, 0x81];
+        let small = cpu::decode(&bytes, State::emulation()).unwrap();
+        let large = cpu::decode(&bytes, State::observed(false, 0)).unwrap();
+        let variable = matches!(
+            opcode,
+            0x09 | 0x29 | 0x49 | 0x69 | 0x89 | 0xa9 | 0xc9 | 0xe9 | 0xa0 | 0xa2 | 0xc0 | 0xe0
+        );
+        assert_eq!(large.len - small.len, usize::from(variable));
+        assert_eq!(
+            cpu::decode(&bytes[..large.len - 1], State::observed(false, 0)).unwrap_err(),
+            cpu::Error::Truncated
+        );
+    }
+}
+
+#[test]
+fn shared_callee_returns_to_each_caller() {
+    let mut bytes = rom(1);
+    bytes[..9].copy_from_slice(&[0x20, 8, 0x80, 0x20, 8, 0x80, 0xea, 0x60, 0x60]);
+    let cart = probe(&mut Cursor::new(&bytes), BANK as u64)
+        .unwrap()
+        .unwrap();
+    let result = super::discovery::discover(&cart, &bytes, None).unwrap();
+    assert!(result.cells[6].is_start());
+}

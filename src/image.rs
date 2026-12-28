@@ -1406,6 +1406,24 @@ impl Image {
                 ElfMetadata::default(),
                 BTreeSet::new(),
             )
+        } else if !magic.starts_with(b"MZ")
+            && !matches!(
+                magic,
+                [0xfe, 0xed, 0xfa, 0xce | 0xcf] | [0xce | 0xcf, 0xfa, 0xed, 0xfe]
+            )
+            && let Some(cart) = {
+                let length = source.len()?;
+                crate::snes::probe(&mut source, length)?
+            }
+        {
+            if let Some(reason) = cart.unsupported {
+                bail!("{reason}");
+            }
+            open_warnings.push(
+                "SNES ROM banks mix code and data. Supply an instruction boundary and CPU mode."
+                    .into(),
+            );
+            (cart.image(), ElfMetadata::default(), BTreeSet::new())
         } else {
             let (info, high_vm_segments, symbols_hidden) =
                 parse_object(&source, &mut open_warnings)?;

@@ -36,6 +36,7 @@ pub enum WindowStatus {
 pub enum WindowReason {
     UnsupportedArchitecture,
     UnknownArmMode,
+    UnknownSnesWidth,
     UnalignedAddress,
     OutsideAddressSpace,
     NotExecutable,
@@ -61,6 +62,9 @@ pub struct InstructionWindow {
     /// Only returned when the next instruction decoded in the same bounded
     /// mapping. It does not certify coverage beyond that instruction.
     pub next_address: Option<String>,
+    /// Pass this state with next_address to resume a 65C816 window.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_snes_mode: Option<String>,
     /// Explains why the requested count or a continuation is unavailable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<WindowReason>,
@@ -219,6 +223,17 @@ pub fn decode_window(
     count: usize,
     include_immediates: bool,
 ) -> Result<InstructionWindow> {
+    decode_window_with_mode(image, address, count, include_immediates, None)
+}
+
+/// As decode_window, with optional initial processor state for SNES ROMs.
+pub fn decode_window_with_mode(
+    image: &Image,
+    address: u64,
+    count: usize,
+    include_immediates: bool,
+    snes_mode: Option<&str>,
+) -> Result<InstructionWindow> {
     use WindowReason::*;
     use WindowStatus::*;
 
@@ -236,11 +251,16 @@ pub fn decode_window(
         file_offset_base: image.file_offset_base(),
         instructions: Vec::new(),
         next_address: None,
+        next_snes_mode: None,
         reason: None,
         message: None,
         undecoded: None,
         code_architecture: None,
     };
+    if image.info.format == crate::snes::FORMAT {
+        return snes_window(image, window, address, snes_mode);
+    }
+    ensure!(snes_mode.is_none(), "snes_mode requires a SNES image");
     let hybrid = (image.info.format == "pe" && image.info.architecture == "aarch64")
         .then(|| image.pe_hybrid())
         .flatten()
@@ -406,6 +426,117 @@ pub fn decode_window(
         EndOfCodeRange,
         "The bounded file-backed executable range ended.",
     ))
+}
+
+fn snes_window(
+    image: &Image,
+    mut window: InstructionWindow,
+    address: u64,
+    mode: Option<&str>,
+) -> Result<InstructionWindow> {
+    use crate::snes::cpu::{self, State};
+    use WindowReason::*;
+    use WindowStatus::*;
+    let mut state = match mode {
+        Some(m) => State::parse(m)?,
+        None if Some(address) == image.info.entry => State::emulation(),
+        None => State::default(),
+    };
+    if address > 0xffffff {
+        return Ok(window.stop(
+            Unsupported,
+            OutsideAddressSpace,
+            "Expected a 24-bit CPU address.",
+        ));
+    }
+    if !image.is_executable_address(address) {
+        return Ok(window.stop(
+            Unsupported,
+            NotExecutable,
+            "No cartridge ROM at this CPU address.",
+        ));
+    }
+    let limit = ((window.requested_count + 1) * 4).min(0x8000 - (address as usize & 0x7fff));
+    let mapped = match read_verified_code(image, address, limit) {
+        Ok(mapped) => mapped,
+        Err(error) => return Ok(window.stop(Failed, ReadFailed, format!("{error:#}"))),
+    };
+    let mut pos = 0;
+    loop {
+        let full = window.instructions.len() == window.requested_count;
+        let status = if full { Complete } else { Partial };
+        let rest = &mapped.bytes[pos..];
+        if rest.is_empty() {
+            return Ok(window.stop(status, EndOfCodeRange, "End of ROM mapping."));
+        }
+        let op = match cpu::decode(rest, state) {
+            Ok(op) => op,
+            Err(error) => {
+                let (reason, size, message) = match error {
+                    cpu::Error::Width => (
+                        UnknownSnesWidth,
+                        1,
+                        "Unknown immediate width. Supply snes_mode at this instruction.",
+                    ),
+                    cpu::Error::Truncated => (
+                        UndecodedInstruction,
+                        rest.len(),
+                        "Instruction crosses a ROM mapping boundary.",
+                    ),
+                };
+                window.undecoded = Some(ObservedBytes::at(&mapped, pos, size));
+                return Ok(window.stop(status, reason, message));
+            }
+        };
+        let pc = address as u32 + pos as u32;
+        if full {
+            window.next_address = Some(format!("0x{pc:x}"));
+            window.next_snes_mode = Some(state.mode());
+            return Ok(window);
+        }
+        let target_value = op.target(pc).map(|target| {
+            (
+                u64::from(target),
+                if op.is_call() {
+                    TargetKind::Call
+                } else if op.name == "per" {
+                    TargetKind::Address
+                } else {
+                    TargetKind::Branch
+                },
+            )
+        });
+        let relative = target_value
+            .filter(|_| matches!(op.addr, cpu::Addr::Rel | cpu::Addr::Rel16))
+            .map(|(v, _)| format!("${v:06X}"));
+        window.instructions.push(Instruction {
+            observed: ObservedBytes::at(&mapped, pos, op.len),
+            instruction: op.text(relative.as_deref()),
+            immediates: Vec::new(),
+            target: target_value.map(|(v, _)| format!("0x{v:x}")),
+            target_kind: target_value.map(|(_, kind)| kind),
+            target_value,
+            target_wraps: false,
+            target_name: None,
+            target_name_source: None,
+            target_name_truncated: false,
+            target_name_inferred_from: None,
+            resolved: None,
+            resolved_wraps: false,
+            resolved_from: None,
+            resolved_name: None,
+            resolved_name_source: None,
+            resolved_name_truncated: false,
+            resolved_name_inferred_from: None,
+            resolved_value: None,
+        });
+        state = if op.is_call() || op.ends_block() {
+            State::default()
+        } else {
+            state.after(op)
+        };
+        pos += op.len;
+    }
 }
 
 impl InstructionWindow {

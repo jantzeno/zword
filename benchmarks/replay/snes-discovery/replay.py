@@ -1,0 +1,143 @@
+"""Local LoROM replay. Never writes in the ROM or reference directories."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def reference(root, rom, trace, size):
+    """Reuse the external project's read-only listing and three trace readers."""
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(root / 'tools/scripts'))
+    from review_game import Store, instruction_states, load_bank, is_data_directive
+
+    expected = {}
+    for bank in range(len(rom) // size):
+        starts, _ = load_bank(bank, rom)
+        for pos, length, _, body in starts.values():
+            if not is_data_directive(body):
+                expected[pos] = length
+    states = set()
+    store = Store(root / 'corpus')
+    for run in store.runs():
+        if run['status'] != 'complete' or run['provenance']['modifications']:
+            continue
+        require(run['metadata']['rom_sha256'] == hashlib.sha256(rom).hexdigest(),
+                'capture belongs to a different ROM')
+        for pos, op, mx, e, raw in instruction_states(store, run):
+            if pos is None:
+                continue
+            require(pos in expected and rom[pos] == op, f'unexpected start {pos:06X}')
+            if raw is not None:
+                require(raw == rom[pos:pos+expected[pos]], f'trace bytes differ at {pos:06X}')
+            states.add((pos, op, mx, e))
+    require(expected and states, 'missing reference instructions or observations')
+    with trace.open('x') as f:
+        f.write('offset\topcode\tstatus_mx\temulation\n')
+        for row in sorted(states):
+            f.write('%06X\t%02X\t%02X\t%d\n' % row)
+    return expected, states
+
+
+def listing(project, rom, size=32768):
+    """Recover instruction offsets from the generated project independently."""
+    starts = {}
+    for bank in range(len(rom) // size):
+        pos = bank * size
+        for line in (project / f'src/bank{bank}.asm').read_text().splitlines():
+            body, _, comment = line.strip().partition(';')
+            if body.startswith('.include'):
+                require(pos == size-64, 'misplaced internal header')
+                pos += 64
+            elif body.startswith('.db'):
+                pos += body.count('$')
+            elif body and not body.startswith('.') and not body.endswith(':'):
+                raw = bytes.fromhex(comment)
+                require(raw and raw == rom[pos:pos+len(raw)], f'bad instruction at {pos:06X}')
+                starts[pos] = len(raw)
+                pos += len(raw)
+        require(pos == (bank+1)*size, f'bank {bank} length differs')
+    return starts
+
+
+
+def replay(cli, root, tmp, ref, save_trace):
+    def run(*args):
+        out = subprocess.run([cli, *args], cwd=tmp, capture_output=True, text=True)
+        require(out.returncode == 0, f'{args[0]} failed')
+        return json.loads(out.stdout)
+
+    def build(path, rom, prefix, trace=None):
+        with TemporaryDirectory(dir=tmp) as work:
+            project = Path(work) / 'project'
+            summary = run('snes-export', path, '--output', project,
+                          *(['--trace', trace] if trace else []))
+            require(sum(summary['byte_counts'].values()) == len(rom), 'byte counts differ')
+            require(not summary['limit_reached'], 'discovery budget exhausted')
+            subprocess.run(['make', '-s'], cwd=project, check=True)
+            require((project / 'game.smc').read_bytes() == prefix + rom, 'rebuild differs')
+            require((project / 'game.sym').is_file(), 'missing symbols')
+            size = len(rom) // summary['banks']
+            starts = listing(project, rom, size)
+            require(len(starts) == summary['instructions'], 'CPU instruction count differs')
+            require(summary['snes']['reset'] % size in starts, 'missing reset instruction')
+            return starts, summary
+
+    roms = root / 'ROMS' if (root / 'ROMS').is_dir() else root
+    files = sorted(p for p in roms.iterdir() if p.is_file() and p.suffix.lower() in ('.sfc', '.smc'))
+    require(files, 'no cartridge files found')
+    if ref:
+        selected, project = (p.resolve() for p in ref)
+        require(any(p.resolve() == selected for p in files), 'reference input outside the set')
+    payloads = {}
+    for number, path in enumerate(files, 1):
+        info = run('inspect', path)
+        require(info['kind'] == 'snes' and info['snes']['checksum_valid'],
+                f'input {number} failed header or checksum validation')
+        raw = path.read_bytes()
+        offset = info['snes']['prefix_bytes']
+        prefix, rom = raw[:offset], raw[offset:]
+        static, summary = build(path, rom, prefix)
+        digest = hashlib.sha256(rom).digest()
+        boundaries = hashlib.sha256(json.dumps(static).encode()).digest()
+        require(payloads.setdefault(digest, boundaries) == boundaries, 'copier boundary drift')
+        if not ref or path.resolve() != selected:
+            continue
+        trace = tmp / 'states.tsv'
+        expected, states = reference(project, rom, trace, len(rom) // summary['banks'])
+        traced, evidence = build(path, rom, prefix, trace)
+        require(evidence['observed_states'] == len(states), 'wrong number of CPU states')
+        observed = {r[0] for r in states}
+        require(evidence['observed_starts'] == len(observed), 'wrong number of observed starts')
+        require(observed <= traced.keys(), 'missing observed instructions')
+        for mode, starts in [('static', static), ('traced', traced)]:
+            correct = sum(expected.get(pos) == size for pos, size in starts.items())
+            print(f'{mode} precision {correct / len(starts):.2%}, recall {correct / len(expected):.2%}')
+            require(correct == len(starts), f'{mode} boundaries differ from listing')
+        if save_trace:
+            require(not any(save_trace.resolve().is_relative_to(d) for d in (root, project)),
+                    'save trace outside the input and reference directories')
+            with save_trace.open('xb') as out:
+                out.write(trace.read_bytes())
+    print(len(files), 'input files rebuilt byte for byte')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('cli', type=Path)
+    parser.add_argument('snes_directory', type=Path)
+    parser.add_argument('--reference', type=Path, nargs=2, metavar=('INPUT', 'PROJECT'))
+    parser.add_argument('--save-trace', type=Path, help='keep normalized states at a new TSV path')
+    args = parser.parse_args()
+    if args.save_trace and not args.reference:
+        parser.error('--save-trace requires --reference')
+    with TemporaryDirectory(prefix='zword-snes-') as tmp:
+        replay(args.cli.resolve(), args.snes_directory.resolve(), Path(tmp), args.reference, args.save_trace)

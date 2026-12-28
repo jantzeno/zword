@@ -1,0 +1,215 @@
+use super::{
+    BANK, Cartridge, HEADER, MAX_ROM,
+    cpu::{self, Addr, Op},
+    discovery::{self, Cell},
+    mapping::canonical,
+};
+use crate::{onecall, store};
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{BufWriter, Write},
+    path::Path,
+};
+
+fn create(path: &Path) -> Result<BufWriter<File>> {
+    Ok(BufWriter::new(
+        store::private_file_options()
+            .open(path)
+            .with_context(|| format!("creating {}", path.display()))?,
+    ))
+}
+
+fn write_data(out: &mut impl Write, data: &[u8], start: usize, kind: &str) -> Result<()> {
+    for (i, chunk) in data.chunks(16).enumerate() {
+        write!(out, "    .db ")?;
+        for (j, b) in chunk.iter().enumerate() {
+            if j > 0 {
+                write!(out, ", ")?;
+            }
+            write!(out, "${b:02X}")?;
+        }
+        writeln!(out, " ; {:06X} {kind}", start + i * 16)?;
+    }
+    Ok(())
+}
+
+fn data_kind(c: Cell) -> &'static str {
+    if c.issue == Some("conflicting_boundaries") {
+        "conflict"
+    } else if c.pointer {
+        "pointer"
+    } else {
+        "unclassified"
+    }
+}
+
+fn instruction(
+    out: &mut impl Write,
+    op: Op,
+    rom: &[u8],
+    pos: usize,
+    cart: &Cartridge,
+    cells: &[Cell],
+) -> Result<()> {
+    let pc = canonical(pos);
+    let mut label = None;
+    // A symbolic long address would change a bank mirror’s encoding.
+    if let Some(target) = op.target(pc).filter(|_| op.name != "per")
+        && let Some(dest) = cart.offset(target)
+        && cells[dest].label
+        && cells[dest].is_start()
+        && target == canonical(dest)
+        && dest / BANK < 0x7e
+    {
+        let suffix = ["", "", "b", "w", "l"][op.len];
+        label = Some(format!("L{dest:06X}.{suffix}"));
+    }
+    match op.addr {
+        Addr::ImmM => writeln!(out, ".ACCU {}", 8 * (op.len - 1))?,
+        Addr::ImmX => writeln!(out, ".INDEX {}", 8 * (op.len - 1))?,
+        _ => {}
+    }
+    write!(out, "    {} ;", op.text(label.as_deref()))?;
+    for b in &rom[pos..pos + op.len] {
+        write!(out, " {b:02X}")?;
+    }
+    writeln!(out)?;
+    Ok(())
+}
+
+/// Generate a new local project. No assembler is invoked and the source
+/// snapshot and any earlier project remain untouched.
+pub fn export(
+    store_path: &Path,
+    input: &str,
+    output: &Path,
+    trace: Option<&Path>,
+) -> Result<Value> {
+    let max = (MAX_ROM + 512) as u64;
+    let target = onecall::resolve_cli_target(store_path, input, max)?;
+    let path = store::open_snapshot_with_max_bytes(store_path, &target.binary_id, Some(max))?;
+    let mut file = File::open(path)?;
+    let length = file.metadata()?.len();
+    let (report, bytes) = super::read(&mut file, length)?;
+    let cart = &report.cartridge;
+    if let Some(reason) = cart.unsupported {
+        bail!("{reason}");
+    }
+    let (prefix, rom) = bytes.split_at(cart.prefix_bytes);
+    let discovery = discovery::discover(cart, rom, trace)?;
+    let cells = &discovery.cells;
+    let banks = rom.len() / BANK;
+    store::create_private_directory(output)
+        .with_context(|| format!("export requires a new directory at {}", output.display()))?;
+    let src = output.join("src");
+    store::create_private_directory(&src)?;
+    let write = |name: &str, data: &[u8]| -> Result<()> {
+        let mut f = create(&output.join(name))?;
+        f.write_all(data)?;
+        f.flush()?;
+        Ok(())
+    };
+    let mut main = create(&src.join("main.s"))?;
+    writeln!(
+        main,
+        ".MEMORYMAP\n  SLOTSIZE $8000\n  DEFAULTSLOT 0\n  SLOT 0 $8000\n.ENDME\n.ROMBANKSIZE $8000\n.ROMBANKS {banks}"
+    )?;
+    // .LOROM reserves the speed byte and .SNESHEADER recomputes the checksum.
+    let mut header = create(&src.join("hdr.asm"))?;
+    write_data(
+        &mut header,
+        &rom[HEADER],
+        HEADER.start,
+        "header and vectors",
+    )?;
+    header.flush()?;
+    let mut counts = BTreeMap::<&str, usize>::new();
+    let mut instructions = 0;
+    let mut observed = 0;
+    let mut states = 0;
+    let mut issues = Vec::new();
+    let mut issue_count = 0;
+    for bank in 0..banks {
+        writeln!(main, ".include \"src/bank{bank}.asm\"")?;
+        let mut out = create(&src.join(format!("bank{bank}.asm")))?;
+        writeln!(
+            out,
+            ".BANK {bank} SLOT 0\n.ORG $0000\n.SECTION \"Bank{bank}\" FORCE"
+        )?;
+        let mut pos = bank * BANK;
+        let end = pos + BANK;
+        while pos < end {
+            let c = cells[pos];
+            if let Some(reason) = c.issue {
+                issue_count += 1;
+                if issues.len() < 4096 {
+                    issues.push(json!({"offset":pos,"reason":reason}));
+                }
+                writeln!(out, "; {pos:06X} {reason}")?;
+            }
+            if c.label && pos != HEADER.start {
+                writeln!(out, "L{pos:06X}:")?;
+            }
+            let (kind, n) = if pos == HEADER.start {
+                writeln!(out, ".include \"src/hdr.asm\"")?;
+                ("header", HEADER.len())
+            } else if c.is_start() {
+                let op = cpu::decode(&rom[pos..], c.state)
+                    .map_err(|_| anyhow::anyhow!("lost instruction state at {pos:#x}"))?;
+                instruction(&mut out, op, rom, pos, cart, cells)?;
+                instructions += 1;
+                if c.observed != 0 {
+                    states += c.observed.count_ones();
+                    observed += 1;
+                    ("observed", op.len)
+                } else {
+                    ("inferred", op.len)
+                }
+            } else {
+                let kind = data_kind(c);
+                let mut until = pos + 1;
+                while until < end
+                    && until != HEADER.start
+                    && !cells[until].label
+                    && !cells[until].is_start()
+                    && cells[until].issue.is_none()
+                    && data_kind(cells[until]) == kind
+                {
+                    until += 1;
+                }
+                write_data(&mut out, &rom[pos..until], pos, kind)?;
+                (kind, until - pos)
+            };
+            *counts.entry(kind).or_default() += n;
+            pos += n;
+        }
+        writeln!(out, ".ENDS")?;
+        out.flush()?;
+    }
+    main.flush()?;
+    let summary = json!({
+        "binary_id":target.binary_id,"snes":report,"banks":banks,
+        "instructions":instructions,"observed_starts":observed,"observed_states":states,
+        "byte_counts":counts,"limit_reached":discovery.limited,"issue_count":issue_count,
+        "status":if discovery.limited || issue_count!=0 || counts.contains_key("unclassified") {"partial"} else {"complete"},
+    });
+    let mut analysis = summary.clone();
+    analysis["issues"] = Value::Array(issues);
+    write("analysis.json", &serde_json::to_vec_pretty(&analysis)?)?;
+    write("src/linkfile", b"[objects]\ngame.o\n")?;
+    write("README.md",b"Run `make` with WLA-DX 10.9a to produce game.smc and game.sym.\nLabels use headerless hexadecimal ROM offsets. Data marked unclassified may include code.\nThe first 4096 discovery issues are in analysis.json. Original checksums are preserved.\n")?;
+    let link = if prefix.is_empty() {
+        "wlalink -S src/linkfile game.smc"
+    } else {
+        write("src/copier.bin", prefix)?;
+        "wlalink -S src/linkfile game.sfc\n\tcat src/copier.bin game.sfc > game.smc"
+    };
+    write(
+        "Makefile",
+        format!(".PHONY: all\nall:\n\twla-65816 -o game.o src/main.s\n\t{link}\n").as_bytes(),
+    )?;
+    Ok(summary)
+}

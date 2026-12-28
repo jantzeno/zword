@@ -57,6 +57,8 @@ pub enum ArtifactKind {
     PsxExe,
     /// A flat Game Boy Advance cartridge image (`gba`).
     Gba,
+    /// SNES cartridge, possibly with a copier prefix.
+    Snes,
     /// A PlayStation Vita SELF (`eboot.bin`, `.self`, `.suprx`, `.skprx`).
     VitaSelf,
     PsTim,
@@ -213,6 +215,8 @@ pub struct ArtifactInfo {
     pub xbe: Option<XbePage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gba: Option<Box<crate::gba::GbaReport>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snes: Option<Box<crate::snes::Report>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub r5900_elf: Option<R5900ElfPage>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -767,6 +771,8 @@ fn classify(file: &mut File, length: u64) -> Result<(ArtifactKind, Option<DiscLa
         crate::coff_obj::probe(&head[..read], length).is_some()
     } {
         ArtifactKind::CoffObject
+    } else if crate::snes::probe(file, length)?.is_some() {
+        ArtifactKind::Snes
     } else {
         return detect_disc(file, length);
     };
@@ -948,11 +954,23 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
     };
     let mut xbe = None;
     let mut gba = None;
+    let mut snes = None;
     let mut r5900_elf = None;
     let mut ps3_ppu_elf = None;
     let mut ps3_spu_elf = None;
     let mut pe_hybrid = None;
     let image = match kind {
+        ArtifactKind::Snes => {
+            let (report, _) = crate::snes::read(&mut file, file_len)?;
+            let image = if let Some(reason) = report.cartridge.unsupported {
+                image_status = Some(ImageUnavailable::unsupported(reason.into()));
+                None
+            } else {
+                Some(report.cartridge.image())
+            };
+            snes = Some(Box::new(report));
+            image
+        }
         ArtifactKind::Gba => {
             let header = crate::gba::probe(&mut file, file_len)?
                 .context("the GBA ROM header changed during inspection")?;
@@ -1278,6 +1296,7 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
         vita,
         xbe,
         gba,
+        snes,
         r5900_elf,
         ps3_ppu_elf,
         ps3_spu_elf,

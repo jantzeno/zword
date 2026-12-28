@@ -474,7 +474,7 @@ const COMPACT_SUMMARIES: &[(&str, &str)] = &[
     ),
     (
         "instructions_at",
-        "Reuse observed rows for this image. Get original bytes and file offsets for up to 64 instructions. Set compact for byte citations, immediates for decimals. Page at next_address.",
+        "Read up to 64 instructions with original bytes and file offsets. Set compact for byte citations, immediates for decimals. Page at next_address.",
     ),
     (
         "list_store",
@@ -4133,14 +4133,16 @@ struct NativeBytesRequest {
 
 #[derive(Deserialize, JsonSchema)]
 struct InstructionsAtRequest {
-    /// Snapshot or selected image ID returned by an import or selection.
+    /// 65C816 mode: emulation, m8x8, m8x16, m16x8, m16x16 or next_snes_mode.
+    snes_mode: Option<String>,
+    /// Snapshot or selected image ID.
     binary_id: String,
-    /// Preferred file-backed virtual address at an instruction boundary, in hexadecimal.
+    /// Hex virtual address at an instruction boundary.
     address: String,
-    /// Sequential instructions, from 1 to 64. Defaults to 16.
+    /// Row count. Defaults to 16.
     #[schemars(range(min = 1, max = 64))]
     count: Option<usize>,
-    /// Include exact decimal values of decoded operands where supported.
+    /// Include exact decimal operands on x86.
     #[serde(default)]
     immediates: bool,
     /// Omit row size and zero source_index.
@@ -6686,6 +6688,7 @@ impl Zword {
             }
             let pe_header = info.pe_header.take();
             let status = match info.kind {
+                artifact::ArtifactKind::Snes if info.image.is_none() => "unsupported",
                 artifact::ArtifactKind::Unknown
                 | artifact::ArtifactKind::EncryptedDmg
                 | artifact::ArtifactKind::Le
@@ -11097,7 +11100,7 @@ impl Zword {
 
     #[tool(
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "Decode up to 64 sequential native instructions of an imported binary or selected image at an instruction-boundary address. Rows have original bytes, file offset and disassembly. With compact, row size is half the hex string length and an absent source_index means source zero. Set immediates to include exact decimal values and operand widths on x86. Direct branches, calls and PC-relative operands add target and target_name with their source. Use decompile with instruction_limit and instruction_address for pseudocode and the original-byte window together. Needs no discovery, sweep or graph pin. Continue at next_address."
+        description = "Decode up to 64 sequential native instructions of an imported binary or selected image at an instruction-boundary address. Rows have original bytes, file offset and disassembly. With compact, row size is half the hex string length and an absent source_index means source zero. Set immediates to include exact decimal values and operand widths on x86. Direct branches, calls and PC-relative operands add target and target_name with their source. Use decompile with instruction_limit and instruction_address for pseudocode and the original-byte window together. Needs no discovery, sweep or graph pin. Continue at next_address. For a SNES ROM, pass next_snes_mode as snes_mode to continue."
     )]
     async fn instructions_at(
         &self,
@@ -11123,8 +11126,15 @@ impl Zword {
         let compact = request.compact;
         self.run(Lane::Read, None, Some(id.clone()), move |state, path| {
             let path = path.context("missing verified snapshot")?;
-            let mut reply =
-                observed_instruction_window(state, &id, &path, address, count, include_immediates)?;
+            let mut reply = observed_instruction_window(
+                state,
+                &id,
+                &path,
+                address,
+                count,
+                include_immediates,
+                request.snes_mode.as_deref(),
+            )?;
             if compact && let Some(rows) = reply.get_mut("instructions") {
                 compact_instruction_rows(rows);
             }
@@ -14347,12 +14357,12 @@ const IMPORT_NEXT_INSPECT: &str =
 /// Only headers are read. No index is built and no code is decoded. A file
 /// whose kind cannot be read gets no summary: the import itself succeeded.
 fn import_summary(path: &Path) -> (Option<Value>, &'static str) {
-    use artifact::ArtifactKind::{Elf, Gba, MachO, Pe, PsxExe};
+    use artifact::ArtifactKind::{Elf, Gba, MachO, Pe, PsxExe, Snes};
     let Ok(kind) = artifact::kind(path) else {
         return (None, IMPORT_NEXT_INSPECT);
     };
     let mut observed = json!({ "kind": kind });
-    if !matches!(kind, Elf | Pe | MachO | PsxExe | Gba) {
+    if !matches!(kind, Elf | Pe | MachO | PsxExe | Gba | Snes) {
         return (Some(observed), IMPORT_NEXT_INSPECT);
     }
     // The same header read as inspect_artifact, with no member or table page.
@@ -14395,7 +14405,7 @@ fn import_summary(path: &Path) -> (Option<Value>, &'static str) {
             .wiiu_rpx
             .as_ref()
             .is_none_or(|rpx| rpx.status == "laid_out_on_analysis");
-    let next = if direct {
+    let next = if direct && kind != Snes {
         IMPORT_NEXT_NATIVE
     } else {
         IMPORT_NEXT_INSPECT
@@ -14433,10 +14443,16 @@ fn observed_instruction_window(
     address: u64,
     count: usize,
     include_immediates: bool,
+    snes_mode: Option<&str>,
 ) -> Result<Value> {
     let image = state.observed_image_source(snapshot)?.open()?;
-    let mut window =
-        zword::instruction_window::decode_window(&image, address, count, include_immediates)?;
+    let mut window = zword::instruction_window::decode_window_with_mode(
+        &image,
+        address,
+        count,
+        include_immediates,
+        snes_mode,
+    )?;
     let names_partial = window.has_nameable_targets() && {
         let names = decompile::callees::for_binary(&state.store, binary_id, Some(&image));
         zword::instruction_window::name_targets(&mut window, &names);
@@ -14545,8 +14561,15 @@ fn addressed_instruction_evidence(
                 Err(_) => (anchor, 0, Some("graph_unavailable")),
             }
         };
-        let mut window =
-            observed_instruction_window(state, binary_id, &path, start, limit, include_immediates)?;
+        let mut window = observed_instruction_window(
+            state,
+            binary_id,
+            &path,
+            start,
+            limit,
+            include_immediates,
+            None,
+        )?;
         let anchor_text = format!("{anchor:#x}");
         if rows_before > 0 && window["instructions"][rows_before]["address"] != anchor_text {
             window = observed_instruction_window(
@@ -14556,6 +14579,7 @@ fn addressed_instruction_evidence(
                 anchor,
                 limit,
                 include_immediates,
+                None,
             )?;
             rows_before = 0;
             lookback_reason = Some("original_decode_did_not_reach_anchor");
@@ -19515,12 +19539,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn snes_instruction_window_uses_requested_width() -> Result<()> {
+        let scratch = native_fixtures::Scratch::new("snes-mcp");
+        let path = scratch.0.join("game.sfc");
+        fs::write(
+            &path,
+            native_fixtures::snes(&[0xea, 0xa9, 0x34, 0x12, 0x60]),
+        )?;
+        let root = scratch.0.join("store");
+        let snapshot = store::snapshot_input(&path, &root, 0x8000)?;
+        let service = test_service_with_store(root);
+        let mut args = json!({
+            "binary_id": snapshot.binary_id,
+            "address": "0x808001",
+            "count": 1,
+        });
+        let request = serde_json::from_value(args.clone())?;
+        let unknown = structured(service.instructions_at(Parameters(request)).await);
+        assert_eq!(unknown["reason"], "unknown_snes_width");
+        args["snes_mode"] = json!("m16x8");
+        let request = serde_json::from_value(args)?;
+        let value = structured(service.instructions_at(Parameters(request)).await);
+        assert_eq!(value["instructions"][0]["bytes"], "a93412", "{value}");
+        assert_eq!(value["next_address"], "0x808004");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn instructions_at_reads_bytes_without_a_graph_pin() -> Result<()> {
         let (root, binary_id) = tiny_snapshot("instruction-window")?;
         let service = test_service_with_store(root.clone());
         let value = structured(
             service
                 .instructions_at(Parameters(InstructionsAtRequest {
+                    snes_mode: None,
                     binary_id: binary_id.clone(),
                     address: "0x1000".into(),
                     count: Some(2),
@@ -19544,6 +19596,7 @@ mod tests {
         fs::write(&path, b"modified")?;
         let changed = service
             .instructions_at(Parameters(InstructionsAtRequest {
+                snes_mode: None,
                 binary_id: binary_id.clone(),
                 address: "0x1000".into(),
                 count: Some(2),
@@ -19650,6 +19703,7 @@ mod tests {
         structured(
             service
                 .instructions_at(Parameters(InstructionsAtRequest {
+                    snes_mode: None,
                     binary_id: id.to_owned(),
                     address: address.to_owned(),
                     count: Some(count),
@@ -25168,6 +25222,7 @@ mod tests {
         let window = structured(
             service
                 .instructions_at(Parameters(InstructionsAtRequest {
+                    snes_mode: None,
                     binary_id: reply["binary_id"].as_str().unwrap().to_owned(),
                     address: "0x1000".into(),
                     count: Some(1),

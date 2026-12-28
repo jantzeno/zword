@@ -96,7 +96,8 @@ zword xref-build <binary-id> <sweep-id> [--include-data] [--max-graphs N] [--max
 zword xref-to <binary-id> <index-id> 0xTARGET [--store DIR] [--offset N] [--limit N]
 zword xref-from <binary-id> 0xADDRESS <graph-artifact-id> [--store DIR] [--offset N] [--limit N]
 zword read-native-bytes <binary-id> 0xADDRESS [--store DIR] [--length N] [--allow-short]
-zword instructions-at <binary-id> 0xADDRESS [--store DIR] [--count N]
+zword instructions-at <binary-id> 0xADDRESS [--store DIR] [--count N] [--snes-mode MODE]
+zword snes-export <file-or-binary-id> --output DIR [--store DIR] [--trace states.tsv]
 zword catalog [--binary-id ID] [--store DIR] [--offset N] [--limit N]
 zword strings-build <binary-id> [--store DIR]
 zword strings <binary-id> [--index-id ID] [--query TEXT] [--ignore-case] [--min-length N] [--encoding ascii|utf8|utf16le] [--section NAME] [--address 0xADDRESS] [--store DIR] [--offset N] [--limit N]
@@ -220,6 +221,11 @@ options. `--abi gcc` reads calls and returns under GCC's convention (stack
 arguments, result in D0, D2-D7 and A2-A6 preserved); the default, `none`,
 assumes nothing and names every value a function leaves outside D0. See
 [Motorola 68000 family](m68k.md) for what is supported.
+
+A [SNES LoROM cartridge](snes.md) supports inspection, mapped reads and
+65C816 instruction windows. Use `snes-export` to write a standalone WLA-DX
+project to a new directory. Optional trace rows supply observed instruction
+starts and processor widths.
 
 A Game Boy Advance ROM opens directly with `inspect`, `decompile` and the sweep
 commands. Use `firmware select` to map code the program copies to work RAM

@@ -163,6 +163,22 @@ fn utf16le(text: &str) -> Vec<u8> {
 
 pub const RUST_LEGACY_SYMBOL: &str = "_ZN4core3fmt5write17h0123456789abcdefE";
 
+/// One bank with a reset vector at $00:8000 and a valid LoROM header.
+pub fn snes(code: &[u8]) -> Vec<u8> {
+    let mut rom = vec![0; 0x8000];
+    rom[..code.len()].copy_from_slice(code);
+    rom[0x7fc0..0x7fd5].copy_from_slice(b"ZWORD SNES TEST      ");
+    rom[0x7fd5] = 0x20;
+    rom[0x7fd7] = 5;
+    rom[0x7ffd] = 0x80;
+    let checksum = rom
+        .iter()
+        .fold(510u16, |a, &b| a.wrapping_add(u16::from(b)));
+    rom[0x7fdc..0x7fde].copy_from_slice(&(!checksum).to_le_bytes());
+    rom[0x7fde..0x7fe0].copy_from_slice(&checksum.to_le_bytes());
+    rom
+}
+
 /// ELF64 little-endian x86-64 executable.
 ///
 /// | file    | content                                   | address    |

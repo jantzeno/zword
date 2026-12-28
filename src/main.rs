@@ -1569,6 +1569,17 @@ enum Command {
         #[arg(long, default_value_t = store::default_max_input_bytes())]
         max_input_bytes: u64,
     },
+    /// Generate a new, standalone WLA-DX project from a LoROM file or binary ID.
+    SnesExport {
+        input: String,
+        #[arg(long)]
+        output: PathBuf,
+        /// Instruction states TSV (offset, opcode, status_mx, emulation).
+        #[arg(long)]
+        trace: Option<PathBuf>,
+        #[arg(long, default_value = ".zword")]
+        store: PathBuf,
+    },
     /// Analyze one x86-64 or AArch64 function and persist its disassembly graph.
     Analyze {
         path: PathBuf,
@@ -1794,6 +1805,9 @@ enum Command {
     },
     /// Decode a bounded sequence of instructions with their original bytes.
     InstructionsAt {
+        /// 65C816 mode: emulation, m8x8, m8x16, m16x8, m16x16 or next_snes_mode.
+        #[arg(long)]
+        snes_mode: Option<String>,
         /// SHA-256 of an imported input or a selected native image ID.
         binary_id: String,
         #[arg(value_parser = parse_address)]
@@ -4550,7 +4564,17 @@ fn run(command: Command) -> Result<()> {
             let page = source.mapped_bytes(&binary_id, address, length, allow_short)?;
             println!("{}", serde_json::to_string(&page)?);
         }
+        Command::SnesExport {
+            input,
+            output,
+            trace,
+            store,
+        } => {
+            let summary = zword::snes::export(&store, &input, &output, trace.as_deref())?;
+            println!("{}", serde_json::to_string(&summary)?);
+        }
         Command::InstructionsAt {
+            snes_mode,
             binary_id,
             address,
             store,
@@ -4563,9 +4587,14 @@ fn run(command: Command) -> Result<()> {
                 false,
             )?;
             let image = source.open()?;
-            let mut reply = serde_json::to_value(zword::instruction_window::instructions_at(
-                &image, address, count,
-            )?)?;
+            let mut reply =
+                serde_json::to_value(zword::instruction_window::decode_window_with_mode(
+                    &image,
+                    address,
+                    count,
+                    false,
+                    snes_mode.as_deref(),
+                )?)?;
             reply["binary_id"] = serde_json::json!(binary_id);
             println!("{reply}");
         }

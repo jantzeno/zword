@@ -1,0 +1,181 @@
+//! Synthetic LoROMs only. Commercial input checks live in benchmarks/replay.
+#[path = "common/native_fixtures.rs"]
+mod fixtures;
+
+use fixtures::{Scratch, snes};
+use serde_json::Value;
+use std::{fs, path::Path, process::Command};
+
+fn cli(root: &Path, args: &[&str]) -> Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_zword"))
+        .current_dir(root)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{args:?}: {} {}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn snes_width_pagination_and_mirrors() {
+    let tmp = Scratch::new("snes-mode");
+    let root = &tmp.0;
+    let bytes = snes(&[
+        0x18, 0xfb, 0xc2, 0x30, 0xa9, 0x34, 0x12, 0xe2, 0x20, 0xa2, 0x56, 0x78, 0xd0, 0xf6, 0x60,
+    ]);
+    fs::write(root.join("game.bin"), [&[0x42; 512][..], &bytes].concat()).unwrap();
+    let inspect = cli(root, &["inspect", "game.bin"]);
+    assert_eq!(inspect["kind"], "snes");
+    assert_eq!(inspect["snes"]["prefix_bytes"], 512);
+    assert_eq!(inspect["snes"]["checksum_valid"], true);
+    let input = cli(root, &["import", "game.bin"]);
+    let id = input["binary_id"].as_str().unwrap();
+    let first = cli(root, &["instructions-at", id, "0x008000", "--count", "1"]);
+    assert_eq!(first["instructions"][0]["file_offset"], 512);
+    let next = cli(
+        root,
+        &[
+            "instructions-at",
+            id,
+            "0x8001",
+            "--count",
+            "6",
+            "--snes-mode",
+            first["next_snes_mode"].as_str().unwrap(),
+        ],
+    );
+    let rows = &next["instructions"];
+    assert_eq!(rows[2]["bytes"], "a93412");
+    assert_eq!(rows[4]["bytes"], "a25678");
+    assert_eq!(rows[5]["target"], "0x8004");
+    let unknown = cli(root, &["instructions-at", id, "0x808004"]);
+    assert_eq!(unknown["reason"], "unknown_snes_width");
+    assert_eq!(unknown["undecoded"]["file_offset"], 516);
+    let narrow = cli(
+        root,
+        &[
+            "instructions-at",
+            id,
+            "0x808004",
+            "--snes-mode",
+            "m8x16",
+            "--count",
+            "1",
+        ],
+    );
+    assert_eq!(narrow["instructions"][0]["bytes"], "a934");
+    let page = cli(
+        root,
+        &["read-native-bytes", id, "0x808004", "--length", "2"],
+    );
+    assert_eq!(page["file_offset"], 516);
+    assert_eq!(
+        cli(root, &["instructions-at", id, "0x7e8000"])["status"],
+        "unsupported"
+    );
+}
+
+#[test]
+fn snes_traces_and_safe_export() {
+    let tmp = Scratch::new("snes-export");
+    let root = &tmp.0;
+    let input = root.join("rom");
+    // The call consumes its return address and dispatches indirectly.
+    fs::write(
+        &input,
+        snes(&[
+            0x22, 0x08, 0x80, 0, 0xea, 0xea, 0xea, 0xea, 0x7a, 0xdc, 0, 0, 0xa9, 0x34, 0x12, 0x60,
+        ]),
+    )
+    .unwrap();
+    let out = root.join("project");
+    let trace = root.join("trace.tsv");
+    let export = || {
+        zword::snes::export(
+            &root.join("store"),
+            input.to_str().unwrap(),
+            &out,
+            Some(&trace),
+        )
+    };
+    let header = "offset\topcode\tstatus_mx\temulation\n";
+    for row in [
+        "C\tA9\t00\t0\nC\tA9\t20\t0",
+        "C\tAE\t00\t0",
+        "C\tA9\t01\t0",
+        "7FC0\t5A\t00\t0",
+        "C\tA9\t00\t0\nD\t34\t00\t0",
+    ] {
+        fs::write(&trace, format!("{header}{row}")).unwrap();
+        assert!(export().is_err(), "{row}");
+        assert!(!out.exists());
+    }
+    fs::write(&trace, format!("{header}C\tA9\t00\t0\nC\tA9\t10\t0\n")).unwrap();
+    let summary = export().unwrap();
+    assert_eq!(summary["observed_states"], 2);
+    assert_eq!(summary["observed_starts"], 1);
+    let listing = fs::read_to_string(out.join("src/bank0.asm")).unwrap();
+    assert!(listing.contains("lda #$1234.w"));
+    assert!(listing.contains(".db $EA, $EA, $EA, $EA"));
+    assert!(listing.contains("indirect_transfer"));
+    fs::write(out.join("Makefile"), "changed").unwrap();
+    assert!(export().is_err());
+    assert_eq!(fs::read_to_string(out.join("Makefile")).unwrap(), "changed");
+}
+
+#[test]
+fn snes_all_opcodes_round_trip() {
+    let tmp = Scratch::new("snes-opcodes");
+    let root = &tmp.0;
+    let mut code = vec![0; 4096];
+    let mut trace = String::from("offset\topcode\tstatus_mx\temulation\n");
+    for i in 0..512 {
+        let pos = i * 8;
+        code[pos..pos + 4].copy_from_slice(&[i as u8, 0x45, 0x23, 0x81]);
+        trace.push_str(&format!(
+            "{pos:06X}\t{:02X}\t{:02X}\t0\n",
+            i as u8,
+            if i < 256 { 0 } else { 48 }
+        ));
+    }
+    let mut rom = [&[42; 512][..], &snes(&code)].concat();
+    rom[512 + 0x7fd5] = 0x30; // FastROM must keep its original speed byte.
+    fs::write(root.join("rom"), &rom).unwrap();
+    fs::write(root.join("trace"), trace).unwrap();
+    let summary = cli(
+        root,
+        &[
+            "snes-export",
+            "rom",
+            "--output",
+            "project",
+            "--trace",
+            "trace",
+        ],
+    );
+    assert_eq!(summary["observed_starts"], 512);
+    if ["make", "wla-65816", "wlalink"]
+        .iter()
+        .all(|tool| Command::new(tool).arg("-h").output().is_ok())
+    {
+        let project = root.join("project");
+        assert!(
+            Command::new("make")
+                .arg("-s")
+                .current_dir(&project)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let rebuilt = fs::read(project.join("game.smc")).unwrap();
+        assert_eq!(rebuilt.len(), rom.len());
+        for (i, (a, b)) in rom.iter().zip(&rebuilt).enumerate() {
+            assert_eq!(a, b, "file offset {i:#x}");
+        }
+    }
+}
